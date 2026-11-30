@@ -268,6 +268,1310 @@ input[type=color]{padding:3px;height:44px}
 </dialog>
 
 <dialog id="reglages">
+  <p class="sous" id="invite">Identifie-toi pour accéder aux réglages : connecte ce poste avec le mot de passe de l'atelier, ou entre le mot de passe administrateur.</p>
+  <fieldset>
+    <legend>Partage entre les postes</legend>
+    <form id="formSync" class="grille">
+      <label>Mot de passe de l'atelier<input id="sMdp" type="password" autocomplete="current-password" required></label>
+      <button class="principal" id="connecter">Connecter ce poste</button>
+      <button type="button" id="deconnecter">Déconnecter</button>
+    </form>
+    <p class="sous" id="sEtat"></p>
+  </fieldset>
+  <fieldset id="blocAdmin" hidden>
+    <legend>Administrateur</legend>
+    <form id="formAdmin" class="grille">
+      <label>Mot de passe administrateur<input id="aMdp" type="password" autocomplete="new-password" required></label>
+      <button class="principal">Déverrouiller</button>
+    </form>
+    <button type="button" id="verrouiller">Verrouiller</button>
+    <p class="sous" id="aEtat"></p>
+  </fieldset>
+  <fieldset id="blocMachines">
+    <legend>Machines</legend>
+    <p class="sous">Partagées avec les postes connectés. Les flèches ▲ ▼ changent leur ordre sur la page. Si tu changes la cadence ou les pièces pendant un OF, la position affichée est gardée et la suite est recalculée.</p>
+    <div id="parc"></div>
+    <form id="formMachine" class="fiche" autocomplete="off">
+      <label>Nouvelle machine (n°)<input id="mNum" required maxlength="10"></label>
+      <label>Zone<select id="mZone"></select></label>
+      <label>Cadence (produits/min)<input id="mCadence" type="number" min="1" step="any" required inputmode="numeric"></label>
+      <label>Pièces par housse<input id="mPieces" type="text" inputmode="numeric" pattern="[0-9\s]+" required></label>
+      <button class="principal">Ajouter</button>
+    </form>
+  </fieldset>
+  <fieldset id="blocFond">
+    <legend>Fond de page (ce poste)</legend>
+    <div class="grille">
+      <label>Couleur unie<input type="color" id="fondCouleur"></label>
+      <label>Image<input type="file" id="fondImage" accept="image/*"></label>
+      <button type="button" id="fondDefaut">Revenir au fond du fichier</button>
+    </div>
+  </fieldset>
+  <fieldset id="blocNettoyages">
+    <legend>Nettoyages et changement d'OF</legend>
+    <div id="types"></div>
+    <div class="grille">
+      <button type="button" id="ajouterType">+ Ajouter un nettoyage</button>
+      <label>Durée d'un changement d'OF (min)<input type="number" id="dureeOF" min="0" step="1"></label>
+    </div>
+  </fieldset>
+  <button type="button" class="principal" id="fermerReglages">Fermer</button>
+</dialog>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const MIN = 60000, HEURE = 3600000;
+const CLE = "atelier.etat.v1", CLE_SYNC = "atelier.sync", CLE_FOND = "atelier.fond", CLE_CHOIX = "atelier.machine", CLE_PROTEGE = "atelier.protege";
+
+/* ───── Outils ───── */
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+const lire = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
+const ecrire = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } };
+const deux = n => String(n).padStart(2, "0");
+const hm = t => { const d = new Date(t); return deux(d.getHours()) + ":" + deux(d.getMinutes()); };
+const memeJour = (a, b) => new Date(a).toDateString() === new Date(b).toDateString();
+const quand = t => memeJour(t, Date.now()) ? hm(t) : new Date(t).toLocaleDateString("fr-FR", { weekday: "short", day: "numeric" }) + " " + hm(t);
+const jourLong = t => new Date(t).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
+const dureeTexte = min => { const m = Math.max(0, Math.round(min)); return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + deux(m % 60); };
+/* Durée à la seconde près, pour les décomptes qui défilent */
+const chrono = ms => { const s = Math.max(0, Math.ceil(ms / 1000)), h = Math.floor(s / 3600), mn = Math.floor(s / 60) % 60;
+  return h ? `${h} h ${deux(mn)} min ${deux(s % 60)} s` : mn ? `${mn} min ${deux(s % 60)} s` : `${s} s`; };
+/* "HH:MM" → date la plus proche de maintenant (gère le passage de minuit) */
+function heureProche(texte, ref) {
+  const [h, m] = texte.split(":").map(Number);
+  const d = new Date(ref); d.setHours(h, m, 0, 0);
+  if (d - ref > 12 * HEURE) d.setDate(d.getDate() - 1);
+  else if (ref - d > 12 * HEURE) d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+/* Ne redessine que si le contenu change (évite de perdre un clic) */
+function dessiner(el, html) { if (el._html !== html) { el._html = html; el.innerHTML = html; } }
+
+/* ───── Machines ───── */
+const FICHIER = CONFIG.zones.flatMap((z, zone) => z.machines.map(m => ({ ...m, n: String(m.n), zone })));
+let MACHINES = [], parNumero = new Map();     // remplies par majParc()
+/* Les machines du fichier, corrigées par ce qui a été réglé dans la page (etat.parc) */
+function fiches() {
+  const liste = new Map(FICHIER.map(m => [m.n, m]));
+  for (const [n, f] of Object.entries(etat.parc)) f.suppr ? liste.delete(n) : liste.set(n, { ...liste.get(n), ...f, n });
+  return liste;
+}
+function majParc() {
+  // ordre choisi dans la page ; les machines jamais rangées viennent après, par numéro
+  const rangs = new Map((etat.ordre?.liste || []).map((n, i) => [n, i])), rang = m => rangs.get(m.n) ?? 1e9;
+  MACHINES = [...fiches().values()]
+    .map(m => ({ ...m, zone: borne(m.zone, 0, CONFIG.zones.length - 1), housses: m.housses || CONFIG.houssesParOF }))
+    .sort((a, b) => rang(a) - rang(b) || a.n.localeCompare(b.n, "fr", { numeric: true }));
+  parNumero = new Map(MACHINES.map(m => [m.n, m]));
+  if (!parNumero.has(choix)) { choix = MACHINES[0]?.n; viderSaisie(); cleFormulaire = ""; $("#refs")._html = null; }
+}
+
+/* ───── Données ───── */
+const objet = o => o && typeof o === "object" && !Array.isArray(o) ? o : {};
+function fusion(a, b) {           // pour chaque élément, la modification la plus récente gagne
+  const r = { pauses: {}, machines: {}, parc: {}, ordre: null, reglages: null };
+  for (const src of [a, b]) {
+    for (const cle of ["pauses", "machines", "parc"])
+      for (const [id, v] of Object.entries(objet(src && src[cle])))
+        if (v && typeof v.maj === "number" && (!r[cle][id] || v.maj > r[cle][id].maj)) r[cle][id] = v;
+    const o = src && src.ordre;
+    if (o && Array.isArray(o.liste) && typeof o.maj === "number" && (!r.ordre || o.maj > r.ordre.maj)) r.ordre = o;
+    const g = src && src.reglages;
+    if (g && g.v === 6 && Array.isArray(g.nettoyages) && (!r.reglages || g.maj > r.reglages.maj)) r.reglages = g;
+  }
+  const limite = Date.now() - 24 * HEURE;   // les pauses de plus de 24 h sont effacées
+  for (const [id, p] of Object.entries(r.pauses)) if (!(p.debut > limite)) delete r.pauses[id];
+  return r;
+}
+let etat = fusion(lire(CLE, null), null);
+const suivant = ancien => Math.max(Date.now(), (ancien || 0) + 1);
+const reglages = () => etat.reglages || { nettoyages: CONFIG.nettoyages, dureeOF: CONFIG.dureeChangementOF, maj: 0 };
+function changer() {
+  if (!ecrire(CLE, etat)) alert("Impossible d'enregistrer sur ce poste (stockage du navigateur plein ou bloqué).");
+  rendre();
+  clearTimeout(changer.minuteur);
+  changer.minuteur = setTimeout(synchroniser, 500);
+}
+function majMachine(n, modif) {
+  const o = etat.machines[n] || {};
+  etat.machines[n] = { ...o, ...modif, maj: suivant(o.maj) };
+  changer();
+}
+function majPause(id, modif) {
+  const o = etat.pauses[id]; if (!o) return;
+  etat.pauses[id] = { ...o, ...modif, maj: suivant(o.maj) };
+  changer();
+}
+
+/* ═════════ PAUSES ═════════ */
+const pausesValides = () => Object.values(etat.pauses).filter(p => !p.suppr);
+const cleNom = n => n.trim().toLocaleLowerCase("fr");
+const numeroPause = p => pausesValides().filter(q => cleNom(q.nom) === cleNom(p.nom) && q.debut <= p.debut && q.debut > p.debut - 12 * HEURE).length;
+
+const machinesDe = p => p.machines || [String(p.machine)];   // « machine » : saisies faites avant le choix multiple
+
+function lignePause(p, t) {
+  const liste = machinesDe(p);
+  const fin = p.debut + p.duree * MIN, prevue = p.debut > t, retard = t >= fin;
+  const reste = prevue ? "Prévue" : retard ? `<span data-plus="${fin}"></span>` : `<span data-chrono="${fin}"></span>`;
+  const legende = prevue ? "à " + hm(p.debut) : retard ? "de dépassement" : "restantes";
+  return `<li class="absent${prevue ? " prevue" : retard ? " retard" : ""}">
+    <div><b>${esc(p.nom)}</b><small>Machine${liste.length > 1 ? "s" : ""} ${esc(liste.join(", "))} · ${prevue ? "départ" : "depuis"} ${hm(p.debut)} · retour prévu ${hm(fin)}</small>
+      <small>${p.duree} min · pause n° ${numeroPause(p)}</small></div>
+    <div class="reste">${reste}<small>${legende}</small></div>
+    <div class="actions"><button type="button" data-retour="${esc(p.id)}">${prevue ? "Annuler" : "Retour"}</button>
+      <button type="button" data-suppr="${esc(p.id)}" aria-label="Supprimer la saisie" title="Supprimer la saisie">✕</button></div>
+    <div class="barre"><i${prevue ? "" : ` data-barre="${p.debut},${fin}"`}></i></div></li>`;
+}
+
+function rendrePauses() {
+  const t = Date.now();
+  const ouvertes = pausesValides().filter(p => !p.retour).sort((a, b) => (a.debut + a.duree * MIN) - (b.debut + b.duree * MIN));
+  // un opérateur apparaît dans chaque zone où il a au moins une machine
+  const groupes = CONFIG.zones.map((z, i) => ({ nom: z.nom, liste: ouvertes.filter(p => machinesDe(p).some(n => parNumero.get(n)?.zone === i)) }));
+  const autres = ouvertes.filter(p => !machinesDe(p).some(n => parNumero.has(n)));
+  if (autres.length) groupes.push({ nom: "Machine inconnue", liste: autres });
+  dessiner($("#listePauses"), groupes.map(g => {
+    const absents = g.liste.filter(p => p.debut <= t).length;
+    return `<div class="zone"><h3><span>${esc(g.nom)}</span><span class="compte${absents ? " absents" : ""}">${absents ? absents + (absents > 1 ? " absents" : " absent") : "Aucun absent"}</span></h3>
+      ${g.liste.length ? `<ul>${g.liste.map(p => lignePause(p, t)).join("")}</ul>` : `<p class="vide">Personne en pause.</p>`}</div>`;
+  }).join(""));
+
+  const noms = [...new Set(pausesValides().map(p => p.nom))].sort((a, b) => a.localeCompare(b, "fr"));
+  dessiner($("#noms"), noms.map(n => `<option value="${esc(n)}"></option>`).join(""));
+}
+
+/* ═════════ PRODUCTION ═════════ */
+const borne = (v, min, max) => Math.min(max, Math.max(min, v || 0));
+const position = (m, r) => (borne(r.housse, 1, m.housses) - 1) * m.pieces + borne(r.faites, 0, m.pieces);  // en pièces dans l'OF
+const nb = n => Math.round(n).toLocaleString("fr-FR");
+const entier = s => { const t = String(s), c = t.replace(/\D/g, ""); return c ? (/^\s*[-−]/.test(t) ? -Number(c) : Number(c)) : null; };
+
+/* Nettoyage de fin d'OF : à prévoir si le décompte est à zéro ou sous le seuil d'alerte */
+const sousAlerte = (x, reste) => reste <= 0 || reste < (x.alerte || 0);
+
+/* Changement de lot de PA : un décompte de plus (le stock de PA), suivi d'un nettoyage qui remet celui-ci au maximum */
+const ID_LOT = "lot_pa";
+function types(regl) {
+  const cible = regl.nettoyages.find(x => x.id === CONFIG.changementDeLot);
+  if (!cible) return regl.nettoyages;
+  return [...regl.nettoyages, { id: ID_LOT, nom: "Changement de lot PA", titre: `Changement de lot PA : nettoyage ${cible.nom}`,
+    duree: cible.duree, arret: cible.arret, limite: 0, remet: [cible.id], lot: true, echelle: cible.limite }];
+}
+/* Nettoyages dont le décompte repart au maximum quand « x » est fait */
+const remisAuMax = (x, regl) => regl.nettoyages.filter(n => (x.remet || []).includes(n.id) && n.limite > 0);
+const titre = x => x.titre || "Nettoyage " + x.nom;
+
+/* Calcule tous les événements à venir à partir du relevé du compteur.
+   rec.total = pièces cumulées au relevé ; rec.echeances[id] = cumul auquel le décompte arrive à zéro */
+function calculer(m, rec, regl) {
+  if (!rec || rec.panne || !rec.releve || !rec.housse || !(m.cadence > 0) || !(m.pieces > 0)) return null;
+  const parMs = m.cadence / MIN, depart = position(m, rec), ev = [], segments = [];
+  let t = rec.releve, P = depart;          // heure et position atteintes par le calcul
+  const suivis = types(regl).filter(x => !x.finOF && rec.echeances?.[x.id] != null).map(x => {
+    const reste = rec.echeances[x.id] - (rec.total || 0);
+    return { x, seuil: depart + reste, retard: reste <= 0 };
+  }).sort((a, b) => !!b.x.lot - !!a.x.lot);   // à égalité, le changement de lot passe en premier
+  const prochain = () => suivis.reduce((a, b) => !a || Math.max(b.seuil, P) < Math.max(a.seuil, P) ? b : a, null);
+  const produire = cible => {
+    if (cible <= P) return;
+    const fin = t + (cible - P) / parMs;
+    segments.push({ t0: t, t1: fin, p0: P, p1: cible });
+    t = fin; P = cible;
+  };
+  const nettoyer = s => {                  // un nettoyage = toujours sa propre ligne
+    const { x } = s, fin = t + Math.max(0, x.duree || 0) * MIN;
+    ev.push({ genre: "net", id: x.id, nom: x.nom, titre: titre(x), debut: t, fin, arret: x.arret, retard: s.retard, pos: P });
+    if (x.arret) t = fin;
+    s.seuil = x.limite > 0 ? P + x.limite : Infinity; s.retard = false;
+    for (const n of remisAuMax(x, regl).filter(n => !n.finOF)) {
+      let autre = suivis.find(v => v.x.id === n.id);
+      if (!autre) suivis.push(autre = { x: n });
+      autre.seuil = P + n.limite; autre.retard = false;
+    }
+  };
+  for (let h = borne(rec.housse, 1, m.housses); h <= m.housses; h++) {
+    const finHousse = h * m.pieces;
+    let s;
+    while ((s = prochain()) && s.seuil < finHousse && ev.length < 3000) { produire(s.seuil); nettoyer(s); }
+    produire(finHousse);
+    ev.push({ genre: "housse", n: h, debut: t, fin: t });
+    while ((s = prochain()) && s.seuil <= P && ev.length < 3000) nettoyer(s);
+  }
+  const finHousses = t;
+  for (const x of regl.nettoyages) {       // nettoyages de fin d'OF : un avertissement, sans durée
+    const echeance = rec.echeances?.[x.id];
+    if (x.finOF && echeance != null && sousAlerte(x, echeance - (rec.total || 0) - (m.housses * m.pieces - depart)))
+      ev.push({ genre: "fin", id: x.id, nom: x.nom, debut: finHousses, fin: finHousses });
+  }
+  ev.push({ genre: "of", debut: t, fin: t + Math.max(0, regl.dureeOF || 0) * MIN });
+  return { ev, finHousses, segments, depart, parMs };
+}
+
+/* Position dans l'OF et cumul de pièces estimés à l'heure t */
+function estimation(rec, plan, t) {
+  const total = rec?.total || 0;
+  if (!plan) return { pos: 0, total };
+  let p = plan.depart;
+  for (const s of plan.segments) {
+    if (t >= s.t1) p = s.p1;
+    else { if (t > s.t0) p = s.p0 + (t - s.t0) * plan.parMs; break; }
+  }
+  const pos = Math.floor(p);
+  return { pos, total: total + pos - plan.depart };
+}
+/* Décompte de chaque nettoyage à l'heure t.
+   Nettoyage de fin d'OF : « à faire » seulement une fois l'OF terminé */
+function etatNettoyages(rec, regl, plan, t) {
+  const { total } = estimation(rec, plan, t);
+  const liste = types(regl).map(x => {
+    const echeance = rec?.echeances?.[x.id], reste = echeance == null ? null : echeance - total;
+    const aFaire = reste != null && (x.finOF ? plan?.finHousses <= t && sousAlerte(x, reste) : reste <= 0);
+    return { x, reste, aFaire, ev: plan?.ev.find(e => e.id === x.id && e.fin > t) };
+  });
+  // un nettoyage à faire qui en comprend un autre (changement de lot, fréquentiel) : on n'annonce que lui
+  for (const n of liste) if (n.aFaire)
+    for (const a of liste) if (a.aFaire && (n.x.remet || []).includes(a.x.id)) { a.aFaire = false; a.dans = n.x; }
+  return liste;
+}
+/* Nouveau point de départ du calcul à partir d'une position estimée */
+function repere(m, { pos, total }, releve) {
+  const housse = Math.min(m.housses, Math.floor(pos / m.pieces) + 1);
+  return { housse, faites: pos - (housse - 1) * m.pieces, releve, total, estime: true };
+}
+
+/* Cumul de pièces après la saisie d'une position (demande s'il s'agit d'un nouvel OF en cas de doute) */
+function cumulApres(m, ancien, housse, faites, heure) {
+  const total = ancien?.total || 0;
+  if (!ancien?.releve) return total;
+  const avant = position(m, ancien), apres = position(m, { housse, faites });
+  const doute = apres < (ancien.posReelle ?? avant) - m.pieces || calculer(m, ancien, reglages())?.finHousses < heure;
+  const nouvelOF = doute && confirm(`Dernier relevé : housse ${ancien.housse}. Nouveau : housse ${housse}.\n\nOK = c'est un NOUVEL OF\nAnnuler = c'est le même OF`);
+  return total + (nouvelOF ? m.housses * m.pieces - avant + apres : apres - avant);
+}
+
+/* Décomptes après une saisie de position : ceux lus à moins de 5 min sont déjà justes, elle ne doit pas les décaler */
+function decomptesApres(m, ancien, total, heure) {
+  const estime = estimation(ancien, calculer(m, ancien, reglages()), heure).total, echeances = { ...ancien?.echeances };
+  for (const id in echeances) if (Math.abs(heure - ancien.lus?.[id]) < 5 * MIN) echeances[id] += total - estime;
+  return echeances;
+}
+
+let choix = lire(CLE_CHOIX, null);
+let saisieEnCours = false, heureReleveModifiee = false, cleFormulaire = "";
+function viderSaisie() { $("#formProd").reset(); saisieEnCours = heureReleveModifiee = false; }
+/* housse et pièces : obligatoires au premier relevé, ensuite on peut ne saisir qu'un décompte */
+function exigerReleve() {
+  const oui = !etat.machines[choix]?.releve || $("#fHousse").value !== "" || $("#fFaites").value !== "";
+  $("#fHousse").required = $("#fFaites").required = oui;
+}
+
+function rendreTuiles() {
+  const t = Date.now(), regl = reglages();
+  dessiner($("#tuiles"), CONFIG.zones.map((z, i) => `<h3>${esc(z.nom)}</h3><div class="tuiles">${
+    MACHINES.filter(m => m.zone === i).map(m => {
+      const rec = etat.machines[m.n], plan = calculer(m, rec, regl);
+      let corps = "<small>À renseigner</small>";
+      if (rec?.panne) {
+        corps = `<span class="tard"><b>EN PANNE</b></span><span>depuis ${quand(rec.panne.depuis)}</span><small>Production suspendue · housse ${rec.housse} / ${m.housses}</small>`;
+      } else if (plan) {
+        const h = plan.ev.find(e => e.genre === "housse" && e.fin > t);
+        const net = plan.ev.find(e => e.genre === "net" && e.fin > t);
+        const nets = etatNettoyages(rec, regl, plan, t), dus = nets.filter(n => n.aFaire);
+        const enFin = nets.filter(n => n.x.finOF && n.ev);
+        corps = (h
+          ? `<span>Housse ${h.n} / ${m.housses}</span><span>Fin housse <b>${quand(h.fin)}</b></span><small>Fin OF : ${quand(plan.finHousses)}</small>`
+          : `<span>OF terminé</span><small>depuis ${quand(plan.finHousses)}</small>`)
+          + (dus.length ? `<small class="tard">À faire : ${noms(dus)}</small>`
+            : net ? `<small>${esc(net.nom)} : ${quand(net.debut)}</small>`
+            : nets.every(n => n.reste == null) ? "<small>Décomptes à saisir</small>"
+            : enFin.length ? "" : "<small>Pas de nettoyage dans cet OF</small>")
+          + (enFin.length ? `<small class="attention">Fin d'OF : ${noms(enFin)} à faire</small>` : "");
+      }
+      const housse = rec?.panne ? rec.housse : plan ? plan.ev.find(e => e.genre === "housse" && e.fin > t)?.n ?? m.housses : 0;
+      const premiere = m.housses - (CONFIG.houssesParOF - CONFIG.pulseDes), pulse = housse >= premiere;
+      const force = pulse ? borne((housse - premiere) / Math.max(1, m.housses - premiere), 0, 1) : 0;
+      return `<button type="button"${pulse ? ` style="--f:${force.toFixed(2)}"` : ""} class="tuile${pulse ? " pulse" : ""}${rec?.panne ? " enpanne" : ""}${m.n === choix ? " choisie" : ""}" data-machine="${esc(m.n)}" aria-pressed="${m.n === choix}"><b>Machine ${esc(m.n)}</b>${corps}</button>`;
+    }).join("")}</div>`).join(""));
+}
+const noms = liste => liste.map(n => esc(n.x.nom)).join(", ");
+
+/* Bandeau en haut de page : OF terminé et nettoyage de fin d'OF à faire */
+function rendreAlertes() {
+  const t = Date.now(), regl = reglages();
+  const lignes = MACHINES.map(m => {
+    const rec = etat.machines[m.n];
+    const dus = etatNettoyages(rec, regl, calculer(m, rec, regl), t).filter(n => n.x.finOF && n.aFaire);
+    return dus.length ? `<div>⚠ Machine ${esc(m.n)} : OF terminé, à faire : ${noms(dus)}</div>` : "";
+  }).join("");
+  $("#alertes").hidden = !lignes;
+  dessiner($("#alertes"), lignes);
+}
+
+function rendrePanneau() {
+  const m = parNumero.get(choix);
+  $(".panneau").hidden = !m;
+  if (!m) return;
+  const rec = etat.machines[m.n], regl = reglages(), t = Date.now();
+  const sec = Math.round(m.pieces / m.cadence * 60);
+  $("#titreMachine").textContent = `Machine ${m.n} · ${m.cadence} produits/min · ${m.pieces} pièces par housse · ${Math.floor(sec / 60)} min ${deux(sec % 60)} s par housse`;
+  $("#fHousse").max = m.housses; $("#fFaites").max = m.pieces;
+  const panne = rec?.panne;
+  $("#boutonPanne").textContent = panne ? "Remettre en marche" : "Déclarer en panne";
+  $("#boutonPanne").className = panne ? "principal" : "danger";
+  $("#boutonRaz").textContent = `Réinitialiser la machine ${m.n}`;
+  $("#boutonRaz").disabled = !rec || Object.keys(rec).every(c => c === "maj");   // rien à effacer
+  $("#formProd").hidden = $("#dernierReleve").hidden = !!panne;
+  $("#bandeauPanne").hidden = !panne;
+  if (panne) $("#bandeauPanne").textContent = `Machine en panne depuis ${quand(panne.depuis)} (${dureeTexte((t - panne.depuis) / MIN)}). Production suspendue à la housse ${rec.housse}, ${nb(rec.faites)} pièces faites.`;
+
+  $("#dernierReleve").textContent = !rec?.releve ? "Aucun relevé pour cette machine."
+    : rec.estime ? `Position estimée ${quand(rec.releve)} : housse ${rec.housse}, ${nb(rec.faites)} pièces faites. Un nouveau relevé la recale.`
+    : `Dernier relevé ${quand(rec.releve)} : housse ${rec.housse}, ${nb(rec.faites)} pièces faites.`;
+  const cle = m.n + "|" + (rec?.releve || "");
+  if (cle !== cleFormulaire && !saisieEnCours) { cleFormulaire = cle; viderSaisie(); }
+  if (!heureReleveModifiee && document.activeElement !== $("#fHeure")) $("#fHeure").value = hm(t);
+  exigerReleve();
+
+  const plan = calculer(m, rec, regl), nets = etatNettoyages(rec, regl, plan, t);
+  const cartes = $("#refs");
+  const champLot = (nom, texte) => `<label>${texte}<input type="text" inputmode="numeric" pattern="[0-9\\s]+" required data-lot="${nom}"></label>`;
+  dessiner(cartes, nets.map(({ x }) => `<div class="ref"><b>${esc(x.nom)}</b>
+      <div><span class="decompte" data-decompte="${esc(x.id)}"></span> <small>${x.lot ? "pièces de PA restantes" : "pièces restantes"}</small></div><p></p>
+      <form class="saisie${x.lot ? " lot" : ""}" data-saisie="${esc(x.id)}" autocomplete="off">${x.lot
+        ? champLot("housses", "Housses de PA restantes") + champLot("parHousse", "Pièces par housse de PA") + champLot("tremie", "Estimation du reste dans la trémie")
+        : `<label>Lu sur la machine<input type="text" inputmode="numeric" pattern="-?[0-9\\s]+" required data-restant="${esc(x.id)}"></label>`}<button>OK</button></form>
+      <button type="button" data-fait="${esc(x.id)}">${x.lot ? "Lot changé et nettoyage fait" : "Nettoyage fait"}</button></div>`).join(""));
+  const lot = nets.find(n => n.x.lot);
+  // les valeurs sont mises à jour sur place, pour que les boutons restent cliquables
+  cartes.querySelectorAll(".ref").forEach((carte, i) => {
+    const n = nets[i], valeur = n.reste == null ? "—" : nb(Math.max(0, n.reste));
+    carte.querySelector(".decompte").textContent = valeur;
+    const { x, reste: r } = n;
+    const enFin = !!x.finOF && !n.aFaire && (!!n.ev || (!!panne && r != null && sousAlerte(x, r - (m.housses * m.pieces - position(m, rec)))));
+    // bord : vert au-dessus de 50 % restant, orange de 25 à 50 %, rouge en dessous
+    const max = x.lot ? x.echelle : x.limite, part = r == null ? null : max > 0 ? r / max : r > 0 ? 1 : 0;
+    const avecLot = !x.lot && !!lot?.x.remet.includes(x.id) && (lot.aFaire || !!lot.ev && (r == null || lot.reste <= r));
+    if (x.lot) {
+      const champ = carte.querySelector('[data-lot="parHousse"]'), dernier = rec?.pa;
+      champ.required = !dernier; champ.placeholder = dernier ? "dernier : " + nb(dernier.parHousse) : "";
+    }
+    carte.classList.toggle("vert", part != null && part > .5);
+    carte.classList.toggle("orange", part != null && part >= .25 && part <= .5);
+    carte.classList.toggle("rouge", part != null && part < .25);
+    carte.classList.toggle("du", n.aFaire);
+    carte.classList.toggle("prevu", enFin);
+    carte.querySelector("p").textContent =
+        n.aFaire ? (x.lot ? "À FAIRE : changement de lot, stock de PA épuisé"
+          : (x.finOF ? "À FAIRE : l'OF est terminé" : "À FAIRE") + (r < 0 ? ` (dépassé de ${nb(-r)} pièces)` : ""))
+      : n.dans ? `À faire avec : ${n.dans.nom}`
+      : avecLot ? (lot.aFaire ? "Sera remis au max avec le changement de lot" : `Remis au max au changement de lot (${quand(lot.ev.debut)})`)
+      : r == null ? (x.lot ? "Remplis les 3 cases quand un changement de lot approche." : "Saisis les pièces restantes affichées par la machine.")
+      : enFin ? "À faire à la fin de cet OF" + (n.ev ? ` (${quand(n.ev.debut)})` : "")
+      : panne ? "Production suspendue : décompte figé."
+      : n.ev ? `${x.lot ? "Changement de lot prévu" : "Prévu"} ${quand(n.ev.debut)}`
+      : !plan ? "Saisis la housse en cours pour avoir l'heure."
+      : x.finOF ? `Pas à la fin de cet OF : il restera ${nb(r - (m.housses * m.pieces - estimation(rec, plan, t).pos))} pièces.`
+      : `Pas dans cet OF (≈ ${dureeTexte(r / m.cadence)} de production)`;
+  });
+
+  const dus = nets.filter(n => n.aFaire);
+  if (panne) {
+    const aProduire = m.housses * m.pieces - position(m, rec);
+    dessiner($("#planning"), `<p class="vide">Production suspendue. Il reste ${nb(aProduire)} pièces à produire dans cet OF (≈ ${dureeTexte(aProduire / m.cadence)} de marche, hors nettoyages). Les heures seront recalculées à la remise en marche.</p>`);
+    return;
+  }
+  if (!plan) { dessiner($("#planning"), `<p class="vide">Saisis le relevé pour afficher le planning.</p>`); return; }
+  const avenir = plan.ev.filter(e => e.fin > t || (e.genre === "of" && e.fin >= t));
+  if (!avenir.length) {
+    dessiner($("#planning"), `<p class="vide">D'après le calcul, cet OF est terminé. Saisis un nouveau relevé.</p>`
+      + (dus.length ? `<p class="tard"><b>À faire : ${noms(dus)}</b></p>` : ""));
+    return;
+  }
+
+  const h = avenir.find(e => e.genre === "housse"), net = avenir.find(e => e.genre === "net"), of = plan.ev[plan.ev.length - 1];
+  const enFin = nets.filter(n => n.x.finOF && n.ev);
+  let jour = "";
+  const enAttente = dus.filter(n => !(n.ev && n.ev.debut <= t)).map(n =>
+    `<tr class="net"><td class="tard"><b>À faire</b></td><td>${esc(titre(n.x))}</td><td>—</td><td>${n.x.finOF ? "OF terminé" : n.x.lot ? "stock de PA épuisé" : "décompte à zéro"}</td></tr>`).join("");
+  // « Reste à produire » : pièces à faire avant que la ligne arrive ; les chiffres sont remplis par continu()
+  const dans = (texte, instant) => `${texte} <span data-chrono="${instant}"></span>`;
+  const total = m.housses * m.pieces;
+  const lignes = avenir.map(e => {
+    let sep = "";
+    const j = jourLong(e.debut);
+    if (j !== jour) { jour = j; sep = `<tr class="jour"><td colspan="4">${j}</td></tr>`; }
+    const ligne = (classe, heure, nom, pos, delai) =>
+      sep + `<tr class="${classe}"><td>${heure}</td><td>${nom}</td>${pos == null ? "<td>—</td>" : `<td data-pos="${pos}"></td>`}<td>${delai}</td></tr>`;
+    if (e.genre === "housse")
+      return ligne("", `<b>${hm(e.fin)}</b>`, `Fin housse ${e.n} / ${m.housses}`, e.n * m.pieces,
+        dans(e === h ? "Cette housse sera finie dans" : "Arrive dans", e.fin));
+    if (e.genre === "fin")
+      return ligne("finof", hm(e.debut), `⚠ Fin d'OF : nettoyage ${esc(e.nom)} à faire`, total, dans("Arrive dans", e.debut) + " · pas d'arrêt avant la fin");
+    const plage = `${hm(e.debut)} → ${hm(e.fin)}`, enCours = e.debut <= t;
+    const delai = enCours ? dans("En cours, encore", e.fin) : dans("Arrive dans", e.debut) + ` · dure ${dureeTexte((e.fin - e.debut) / MIN)}`;
+    if (e.genre === "net")
+      return ligne("net", plage, esc(e.titre) + (e.retard ? ' <span class="tard">(à faire)</span>' : ""), enCours ? null : e.pos,
+        `${delai} · ${e.arret ? "machine arrêtée" : "machine en marche"}`);
+    return ligne("of", plage, "Changement d'OF", enCours ? null : total, delai);
+  }).join("");
+  const defilement = $("#planning .defile")?.scrollTop || 0;
+  dessiner($("#planning"), `<div class="resume">
+      <div><small>${h ? "Housse en cours : " + h.n : "Housses"}</small><b>${h ? "fin " + quand(h.fin) : "toutes terminées"}</b></div>
+      <div><small>Prochain nettoyage</small><b>${dus.length ? `<span class="tard">À faire : ${noms(dus)}</span>` : net ? esc(net.nom) + " · " + quand(net.debut) : nets.every(n => n.reste == null) ? "décomptes à saisir" : enFin.length ? noms(enFin) + " · fin d'OF" : "pas dans cet OF"}</b></div>
+      <div><small>Dernière housse terminée à</small><b>${quand(plan.finHousses)}</b></div>
+      <div><small>Changement d'OF</small><b>${quand(of.debut)} → ${hm(of.fin)}</b>${enFin.length ? `<span class="attention">À faire : ${noms(enFin)}</span>` : ""}</div>
+    </div>
+    <div class="defile"><table><thead><tr><th>Heure</th><th>Événement</th><th>Reste à produire</th><th>Délai</th></tr></thead><tbody>${enAttente}${lignes}</tbody></table></div>`);
+  const zone = $("#planning .defile"); if (zone) zone.scrollTop = defilement;
+}
+
+/* ═════════ RÉGLAGES : machines ═════════ */
+const valeurFiche = (m, champ) => m[champ] > 0 ? (champ === "pieces" ? nb(m[champ]) : m[champ]) : "";
+const optionsZones = choisie => CONFIG.zones.map((z, i) => `<option value="${i}"${i === choisie ? " selected" : ""}>${esc(z.nom)}</option>`).join("");
+function rendreParc(force) {
+  const boite = $("#parc");
+  if (!force && boite.contains(document.activeElement)) return;
+  const fleche = (m, sens, possible) => { const nom = sens < 0 ? "Monter" : "Descendre";
+    return `<button type="button" data-sens="${sens}" aria-label="${nom} la machine ${esc(m.n)}" title="${nom}"${possible ? "" : " disabled"}>${sens < 0 ? "▲" : "▼"}</button>`; };
+  dessiner(boite, CONFIG.zones.map((z, i) => {
+    const liste = MACHINES.filter(m => m.zone === i);
+    return `<h4>${esc(z.nom)}</h4>` + (liste.map((m, k) => `<div class="fiche" data-fiche="${esc(m.n)}">
+      <div class="tete">${fleche(m, -1, k > 0)}${fleche(m, 1, k < liste.length - 1)}<b>Machine ${esc(m.n)}</b></div>
+      <label>Zone<select data-champ="zone">${optionsZones(m.zone)}</select></label>
+      <label>Cadence (produits/min)<input type="number" min="1" step="any" inputmode="numeric" data-champ="cadence" value="${valeurFiche(m, "cadence")}"></label>
+      <label>Pièces par housse<input type="text" inputmode="numeric" data-champ="pieces" value="${valeurFiche(m, "pieces")}"></label>
+      <button type="button" data-oter="${esc(m.n)}" aria-label="Supprimer la machine ${esc(m.n)}"${MACHINES.length < 2 ? " disabled" : ""}>Supprimer</button></div>`).join("")
+      || `<p class="vide">Aucune machine.</p>`);
+  }).join(""));
+}
+const ranger = liste => etat.ordre = { liste, maj: suivant(etat.ordre?.maj) };
+/* Monte ou descend une machine d'un cran dans sa zone */
+function deplacer(n, sens) {
+  const m = parNumero.get(n); if (!m) return;
+  const zone = MACHINES.filter(x => x.zone === m.zone), voisine = zone[zone.indexOf(m) + sens]; if (!voisine) return;
+  ranger(MACHINES.map(x => x === m ? voisine.n : x === voisine ? m.n : x.n));
+  changer();
+}
+/* La cadence ou les pièces changent : la position et le cumul d'à présent sont gardés (calculés avec l'ancien réglage), la suite suit le nouveau */
+function reancrer(avant, apres, rec, regl, t) {
+  const autresPieces = apres.pieces !== avant.pieces ? { posReelle: null } : null;
+  if (rec.panne) return autresPieces && { faites: Math.min(rec.faites, apres.pieces), ...autresPieces };
+  const plan = calculer(avant, rec, regl); if (!plan) return null;
+  if (t < plan.finHousses) {
+    const r = repere(avant, estimation(rec, plan, t), t);
+    return { ...r, faites: Math.min(r.faites, apres.pieces), ...autresPieces };
+  }
+  // OF terminé : il le reste, à la même heure
+  const fin = { housse: apres.housses, faites: apres.pieces, releve: plan.finHousses, total: estimation(rec, plan, t).total, estime: true };
+  const nouveau = calculer(apres, { ...rec, ...fin }, regl);
+  if (nouveau) fin.releve -= nouveau.finHousses - plan.finHousses;     // un nettoyage en retard ne doit pas repousser cette heure
+  return { ...fin, ...autresPieces };
+}
+/* Ajoute ou modifie une machine depuis la page */
+function reglerMachine(n, modif) {
+  const avant = parNumero.get(n), actuelle = fiches().get(n) || {}, t = Date.now();
+  const { zone, cadence, pieces, housses } = { ...actuelle, ...modif };
+  etat.parc[n] = { zone, cadence, pieces, ...(housses ? { housses } : {}), maj: suivant(etat.parc[n]?.maj) };
+  majParc();
+  const apres = parNumero.get(n), rec = etat.machines[n];
+  if (!avant) {     // machine nouvelle : son suivi part de zéro
+    if (rec) etat.machines[n] = { maj: suivant(rec.maj) };
+  } else if (rec?.releve && (apres.cadence !== avant.cadence || apres.pieces !== avant.pieces)) {
+    const suite = reancrer(avant, apres, rec, reglages(), t);
+    if (suite) etat.machines[n] = { ...rec, ...suite, maj: suivant(rec.maj) };
+  }
+  // changée de zone après un rangement : elle arrive à la fin de la nouvelle zone
+  if (avant && etat.ordre && apres.zone !== avant.zone) ranger([...MACHINES.map(x => x.n).filter(x => x !== n), n]);
+  changer();
+}
+
+/* ═════════ RÉGLAGES : nettoyages ═════════ */
+function rendreTypes(force) {
+  const boite = $("#types");
+  if (!force && boite.contains(document.activeElement)) return;
+  const regl = reglages();
+  dessiner(boite, regl.nettoyages.map(x => `<div class="type" data-type="${esc(x.id)}">
+      <label>Nom<input data-champ="nom" value="${esc(x.nom)}" maxlength="40"></label>
+      <label>Repart à (pièces)<input type="text" inputmode="numeric" data-champ="limite" value="${nb(Number(x.limite) || 0)}"></label>
+      ${x.finOF
+        ? `<label>Prévenir sous (pièces)<input type="text" inputmode="numeric" data-champ="alerte" value="${nb(Number(x.alerte) || 0)}"></label>`
+        : `<label>Durée (min)<input type="number" data-champ="duree" min="0" step="1" value="${Number(x.duree) || 0}"></label>`}
+      <label class="coche"><input type="checkbox" data-champ="arret"${x.arret && !x.finOF ? " checked" : ""}${x.finOF ? " disabled" : ""}>Arrête la machine</label>
+      <label class="coche"><input type="checkbox" data-champ="finOF"${x.finOF ? " checked" : ""}>À la fin de l'OF</label>
+      <button type="button" data-retirer="${esc(x.id)}">Supprimer</button></div>`).join(""));
+  if (document.activeElement !== $("#dureeOF")) $("#dureeOF").value = regl.dureeOF;
+}
+function majReglages(modif) {
+  const o = reglages();
+  etat.reglages = { ...o, ...modif, v: 6, maj: suivant(o.maj) };
+  changer();
+}
+
+/* ═════════ FOND ═════════ */
+function appliquerFond() {
+  const perso = lire(CLE_FOND, null);
+  const f = perso || CONFIG.fond;
+  document.body.style.backgroundColor = f.couleur || CONFIG.fond.couleur;
+  document.body.style.backgroundImage = f.image ? `url(${JSON.stringify(f.image)})` : "none";
+  $("#fondCouleur").value = f.couleur || CONFIG.fond.couleur;
+}
+function reduireImage(fichier) {
+  return new Promise((ok, non) => {
+    const url = URL.createObjectURL(fichier), img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, 1920 / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url); ok(c.toDataURL("image/jpeg", .82));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); non(new Error("image illisible")); };
+    img.src = url;
+  });
+}
+
+/* ═════════ PARTAGE ENTRE POSTES (service Cloudflare) ═════════ */
+const brute = String(CONFIG.sync.adresse || "").trim();
+const SERVICE = brute && !/^https?:\/\//i.test(brute) ? "https://" + brute : brute;
+let acces = lire(CLE_SYNC, null);
+if (acces && !acces.mdp) { acces = null; try { localStorage.removeItem(CLE_SYNC); } catch {} }   // ancien réglage GitHub : effacé
+let version = 0, etiquette = null, distant = null, occupe = false, aRefaire = false, refuse = false, fermerApres = false;
+
+/* Administrateur : si le service a un second mot de passe, lui seul change ce qui suit */
+const PROTEGES = ["parc", "ordre", "reglages"];          // machines, leur ordre, nettoyages et changement d'OF
+let protege = lire(CLE_PROTEGE, false) === true;         // appris du service, gardé sur le poste
+let admin = null, finAdmin = false;                      // mot de passe administrateur : en mémoire seulement, jamais gardé
+let dernierGeste = 0;
+const identite = () => admin || acces;                   // le mot de passe utilisé pour le partage
+const deverrouille = () => !!admin && !finAdmin;
+const connecte = () => !!acces?.ok;                      // mot de passe de l'atelier accepté par le service
+const anonyme = () => !!SERVICE && !connecte() && !deverrouille();      // personne d'identifié : aucun réglage
+const reserve = () => anonyme() || !!SERVICE && protege && !deverrouille();   // machines, ordre et nettoyages fermés
+const messageAdmin = (texte, erreur) => { const e = $("#aEtat"); e.textContent = texte; e.className = erreur ? "sous erreur" : "sous"; };
+function rendreAcces() {
+  $("#invite").hidden = !anonyme();
+  $("#blocAdmin").hidden = !SERVICE || connecte() && !protege;
+  $("#blocMachines").hidden = $("#blocNettoyages").hidden = reserve();
+  $("#blocFond").hidden = anonyme();
+  $("#formAdmin").hidden = deverrouille();
+  $("#verrouiller").hidden = !deverrouille();
+  messageAdmin(deverrouille() ? "Déverrouillé. Se reverrouille quand tu fermes cette fenêtre."
+    : finAdmin ? "Verrouillé. Les derniers changements attendent d'être envoyés."
+    : "Les machines, leur ordre et les nettoyages sont réservés à l'administrateur.");
+}
+/* Reste-t-il des réglages d'administrateur que le service n'a pas encore ? */
+function aEnvoyer() { const d = fusion(distant, null); return PROTEGES.some(c => stable(etat[c]) !== stable(d[c])); }
+/* Oublie le mot de passe administrateur, seulement quand tout est parti */
+function lacher() { if (admin && finAdmin && !aEnvoyer()) { admin = null; finAdmin = false; if ($("#reglages").open) rendreAcces(); } }
+function verrouiller() {
+  if (!deverrouille()) return;
+  finAdmin = true; lacher();
+  if ($("#reglages").open) rendreAcces();
+  synchroniser();
+}
+function sortirAdmin() { admin = null; finAdmin = false; }
+async function deverrouiller(mdp) {
+  const essai = { mdp, admin: true };
+  messageAdmin("Vérification…");
+  try {
+    const r = await appeler(essai);
+    if (!r.ok) throw await erreurService(r);
+    const j = await r.json().catch(() => null);
+    if (!j || !Number.isInteger(j.version)) throw new Error("l'adresse du service n'est pas la bonne");
+    if (!$("#reglages").open) return;                    // fenêtre fermée pendant l'attente
+    noterRole(r);
+    const enAttente = !!admin;                           // changements pas encore envoyés : on les garde
+    version = j.version; distant = j.etat; etiquette = r.headers.get("ETag");
+    integrer(!enAttente);                                // on repart des réglages du service
+    admin = essai; finAdmin = false; refuse = false; dernierGeste = Date.now();
+    rendreAcces(); rendreParc(true); rendreTypes(true);
+  } catch (e) {
+    messageAdmin(e.refus ? "Mot de passe administrateur refusé." : "Impossible de vérifier : " + (e instanceof TypeError ? "service injoignable" : e.message), true);
+  }
+}
+/* Reprend les données du service. Sans droit d'administrateur, ce qui est réservé vient toujours du service. */
+function integrer(duService) {
+  etat = fusion(etat, distant);
+  if (duService) { const d = fusion(distant, null); for (const c of PROTEGES) etat[c] = d[c]; }
+  ecrire(CLE, etat); rendre();
+}
+/* en-tête et Réglages ; « detail » : le texte des Réglages quand il diffère */
+function statut(texte, classe = "", detail = texte) {
+  const e = $("#etatSync"); e.textContent = texte; e.className = classe;
+  const d = $("#sEtat"); d.textContent = detail; d.className = "sous " + classe;
+}
+const REFUS = ["Mot de passe refusé : clique ici pour le retaper", "erreur", "Mot de passe refusé : retape-le."];
+const stable = o => JSON.stringify(o, (k, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(c => [c, v[c]])) : v);
+function oublier() { sortirAdmin(); acces = null; version = 0; etiquette = distant = null; try { localStorage.removeItem(CLE_SYNC); } catch {} }
+
+const appeler = (a, options = {}) => fetch(SERVICE, { cache: "no-store", ...options,
+  headers: { Authorization: (a.admin ? "Admin " : "Bearer ") + encodeURIComponent(a.mdp), ...options.headers } });
+async function erreurService(r) {
+  const detail = await r.json().then(j => j.erreur, () => null);
+  return Object.assign(new Error(detail || `erreur ${r.status}, vérifie l'adresse du service`), { refus: r.status === 401 });
+}
+/* Le service dit si un mot de passe administrateur existe (un ancien service ne dit rien : rien n'est réservé) */
+function noterRole(r) {
+  const p = (r.headers.get("X-Atelier-Role") || "libre") !== "libre";
+  if (p === protege) return;
+  protege = p; ecrire(CLE_PROTEGE, p);
+  if ($("#reglages").open) rendreAcces();
+}
+async function lireDistant(a) {
+  const r = await appeler(a, { headers: etiquette ? { "If-None-Match": etiquette } : {} });
+  if (r.ok || r.status === 304) noterRole(r);
+  if (r.status === 304) return;
+  if (!r.ok) throw await erreurService(r);
+  const j = await r.json().catch(() => null);
+  if (!j || !Number.isInteger(j.version)) throw new Error("l'adresse du service n'est pas la bonne");
+  version = j.version; distant = j.etat; etiquette = r.headers.get("ETag");
+}
+async function ecrireDistant(a) {
+  const copie = JSON.parse(JSON.stringify(etat));
+  const r = await appeler(a, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version, etat: copie }) });
+  if (r.status === 409) return false;     // un autre poste a écrit entre-temps
+  if (!r.ok) throw await erreurService(r);
+  version = (await r.json()).version; etiquette = null; distant = copie;
+  return true;
+}
+async function synchroniser() {
+  const a = identite();
+  if (!SERVICE) { statut("Non partagé : ce poste uniquement", "", "Il manque l'adresse du service dans le fichier (ligne « sync »)."); return; }
+  if (!a) {
+    if (refuse) statut(...REFUS);
+    else statut("Non partagé : clique ici pour taper le mot de passe", "", "Ce poste n'est pas connecté. Le mot de passe se tape une seule fois.");
+    return;
+  }
+  if (occupe) { aRefaire = true; return; }
+  occupe = true;
+  // déconnecté, ou administrateur entré ou sorti pendant l'attente : on recommence avec le bon mot de passe
+  const change = () => { if (a === identite()) return false; aRefaire = true; return true; };
+  try {
+    let fait = false;
+    for (let essai = 0; essai < 5 && !fait; essai++) {
+      await lireDistant(a);
+      if (change()) return;
+      if (!a.admin && !a.ok) { a.ok = true; ecrire(CLE_SYNC, a); if ($("#reglages").open) rendreAcces(); }
+      integrer(protege && !a.admin);
+      const aJour = distant ? stable(etat) === stable(distant)
+        : !["pauses", "machines", "parc"].some(c => Object.keys(etat[c]).length) && !etat.ordre && !etat.reglages;
+      fait = aJour || await ecrireDistant(a);
+      if (!fait) { etiquette = null; await new Promise(ok => setTimeout(ok, 300 + Math.random() * 1200)); }
+    }
+    if (!fait) throw new Error("conflit, nouvel essai bientôt");
+    if (change()) return;
+    lacher();
+    statut("Partagé · à jour à " + hm(Date.now()), "ok");
+    if (a !== identite()) aRefaire = true;               // l'administrateur vient de sortir
+    if (fermerApres && !a.admin) { fermerApres = false; $("#reglages").close(); }
+  } catch (e) {
+    if (change()) return;
+    // mot de passe faux : on l'oublie tout de suite, pour ne pas enchaîner les essais ratés
+    if (e.refus && a.admin) { sortirAdmin(); aRefaire = true; if ($("#reglages").open) rendreAcces(); }
+    else if (e.refus) { oublier(); refuse = true; statut(...REFUS); if ($("#reglages").open) rendreAcces(); }
+    else statut("Pas de partage : " + (e instanceof TypeError ? "service injoignable (connexion ou adresse)" : e.message), "erreur");
+  } finally {
+    occupe = false;
+    if (aRefaire) { aRefaire = false; setTimeout(synchroniser, 200); }
+  }
+}
+
+/* ═════════ AFFICHAGE ET ACTIONS ═════════ */
+/* Les décomptes défilent en continu : seuls les chiffres sont réécrits, sans redessiner la page */
+const ecritSi = (el, texte) => { if (el.textContent !== texte) el.textContent = texte; };
+function continu() {
+  const t = Date.now();
+  for (const el of document.querySelectorAll("[data-chrono]")) ecritSi(el, chrono(el.dataset.chrono - t));
+  for (const el of document.querySelectorAll("[data-plus]")) ecritSi(el, "+" + chrono(Math.floor((t - el.dataset.plus) / 1000) * 1000));
+  for (const el of document.querySelectorAll("[data-barre]")) {
+    const [debut, fin] = el.dataset.barre.split(",").map(Number);
+    el.style.width = borne((t - debut) / (fin - debut) * 100, 0, 100) + "%";
+  }
+  const m = parNumero.get(choix); if (!m) return;
+  const rec = etat.machines[m.n], { pos, total } = estimation(rec, calculer(m, rec, reglages()), t);
+  for (const el of $("#planning").querySelectorAll("[data-pos]")) ecritSi(el, nb(Math.max(0, el.dataset.pos - pos)));
+  for (const el of $("#refs").querySelectorAll("[data-decompte]")) {
+    const echeance = rec?.echeances?.[el.dataset.decompte];
+    ecritSi(el, echeance == null ? "—" : nb(Math.max(0, echeance - total)));
+  }
+}
+
+/* Cases « Machines » du formulaire de pause : redessinées seulement si la liste change, sans perdre ce qui est coché */
+function rendreCases() {
+  const cochees = new Set(casesMachines().filter(c => c.checked).map(c => c.value));
+  dessiner($("#pMachines"), CONFIG.zones.map((z, i) => `<div><small>${esc(z.nom)}</small>${MACHINES.filter(m => m.zone === i)
+    .map(m => `<label><input type="checkbox" value="${esc(m.n)}" aria-label="Machine ${esc(m.n)}"><span>${esc(m.n)}</span></label>`).join("")}</div>`).join(""));
+  for (const c of casesMachines()) if (cochees.has(c.value)) c.checked = true;
+}
+/* Avertissement : numéros en double dans le fichier, machine sans cadence ou sans pièces */
+function verifier() {
+  const doublons = FICHIER.map(m => m.n).filter((n, i, l) => l.indexOf(n) !== i && !etat.parc[n]);
+  const invalides = MACHINES.filter(m => !(m.cadence > 0) || !(m.pieces > 0)).map(m => m.n);
+  const texte = [doublons.length ? "Numéros de machine en double dans le fichier : " + [...new Set(doublons)].join(", ") + "." : "",
+    invalides.length ? "Cadence ou pièces manquantes (à compléter dans « Réglages ») : machine " + invalides.join(", ") + "." : ""].join(" ").trim();
+  $("#avis").hidden = !texte;
+  ecritSi($("#avis"), texte);
+}
+
+function rendre() {
+  majParc(); rendreCases(); verifier();
+  rendrePauses(); rendreTuiles(); rendrePanneau(); rendreAlertes(); continu();
+  if ($("#reglages").open) { rendreParc(false); rendreTypes(false); }
+}
+
+/* Formulaire de pause */
+const casesMachines = () => [...$("#pMachines").querySelectorAll("input")];
+$("#pMachines").addEventListener("change", () => casesMachines().forEach(c => c.setCustomValidity("")));
+$("#pDurees").innerHTML = CONFIG.dureesPause.map((d, i) => `<label><input type="radio" name="duree" value="${d}"${i ? "" : " checked"}><span>${d} min</span></label>`).join("");
+let heureModifiee = false;
+$("#pHeure").addEventListener("input", () => heureModifiee = true);
+$("#formPause").addEventListener("submit", e => {
+  e.preventDefault();
+  const nom = $("#pNom").value.trim(); if (!nom) { $("#pNom").value = ""; $("#pNom").reportValidity(); return; }
+  const machines = casesMachines().filter(c => c.checked).map(c => c.value);
+  if (!machines.length) { const c = casesMachines()[0]; c?.setCustomValidity("Coche au moins une machine."); c?.reportValidity(); return; }
+  const t = Date.now();
+  const id = t.toString(36) + Math.random().toString(36).slice(2, 7);
+  etat.pauses[id] = { id, nom, machines, duree: Number(document.querySelector("[name=duree]:checked").value),
+    debut: heureModifiee ? heureProche($("#pHeure").value, t) : t, retour: null, maj: t };
+  e.target.reset(); heureModifiee = false; $("#pHeure").value = hm(t);
+  changer();
+});
+$("#listePauses").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.retour) {
+    const p = etat.pauses[b.dataset.retour];
+    if (p) majPause(p.id, p.debut > Date.now() ? { suppr: true } : { retour: Date.now() });
+  }
+  if (b.dataset.suppr && confirm("Supprimer cette saisie ?")) majPause(b.dataset.suppr, { suppr: true });
+});
+
+/* Production */
+$("#tuiles").addEventListener("click", e => {
+  const b = e.target.closest("[data-machine]"); if (!b) return;
+  choix = b.dataset.machine; ecrire(CLE_CHOIX, choix);
+  viderSaisie(); cleFormulaire = ""; $("#refs")._html = null;
+  rendre();
+});
+$("#formProd").addEventListener("input", e => {
+  saisieEnCours = true;
+  if (e.target.id === "fHeure") heureReleveModifiee = true;
+  exigerReleve();
+});
+/* Valeur tapée dans une carte : { id, restant, pa }, ou null si une case est mal remplie */
+function lireCarte(f) {
+  if (!f.reportValidity()) return null;
+  const id = f.dataset.saisie;
+  if (id !== ID_LOT) return { id, restant: entier(f.querySelector("input").value) };
+  const pa = {};
+  for (const c of f.querySelectorAll("input")) pa[c.dataset.lot] = entier(c.value) ?? etat.machines[choix]?.pa?.[c.dataset.lot];
+  return { id, restant: pa.housses * pa.parHousse + pa.tremie, pa };
+}
+const cartesRemplies = () => [...$("#refs").querySelectorAll("form")].filter(f => [...f.querySelectorAll("input")].some(c => c.value.trim() !== ""));
+/* Ajoute les valeurs des cartes aux décomptes, à partir du cumul « total » */
+function ajouterSaisies(saisies, total, rec, echeances, t) {
+  const modif = { echeances, lus: { ...rec?.lus } };
+  for (const s of saisies) { echeances[s.id] = total + s.restant; modif.lus[s.id] = t; if (s.pa) modif.pa = s.pa; }
+  return modif;
+}
+function saisirRestants(saisies) {
+  const m = parNumero.get(choix), rec = etat.machines[choix], t = Date.now();
+  const plan = calculer(m, rec, reglages()), est = estimation(rec, plan, t);
+  // OF en cours : le calcul repart de maintenant, pour que la valeur affichée soit exactement celle saisie
+  const recalage = plan && t < plan.finHousses ? repere(m, est, t) : {};
+  majMachine(choix, { ...recalage, ...ajouterSaisies(saisies, est.total, rec, { ...rec?.echeances }, t) });
+}
+$("#formProd").addEventListener("submit", e => {
+  e.preventDefault();
+  const formes = cartesRemplies(), saisies = formes.map(lireCarte);   // cartes remplies sans avoir cliqué OK
+  if (saisies.includes(null)) return;
+  if ($("#fHousse").value === "") {
+    if (saisies.length) { formes.forEach(f => f.reset()); saisirRestants(saisies); }
+    return;
+  }
+  const m = parNumero.get(choix), ancien = etat.machines[choix], t = Date.now();
+  const releve = heureReleveModifiee ? heureProche($("#fHeure").value, t) : t;
+  const housse = Number($("#fHousse").value), faites = Number($("#fFaites").value);
+  const total = cumulApres(m, ancien, housse, faites, releve);
+  const modif = ajouterSaisies(saisies, total, ancien, decomptesApres(m, ancien, total, releve), t);
+  formes.forEach(f => f.reset()); viderSaisie(); cleFormulaire = "";
+  majMachine(choix, { housse, faites, releve, total, estime: false, posReelle: position(m, { housse, faites }), ...modif });
+});
+$("#refs").addEventListener("submit", e => {
+  e.preventDefault();
+  const saisie = lireCarte(e.target); if (!saisie) return;
+  e.target.reset(); saisirRestants([saisie]);
+});
+$("#refs").addEventListener("change", e => {   // 1500000 → 1 500 000
+  const v = (e.target.dataset.restant || e.target.dataset.lot) && e.target.validity.valid ? entier(e.target.value) : null;
+  if (v != null) e.target.value = nb(v);
+});
+$("#refs").addEventListener("click", e => {
+  const id = e.target.closest("[data-fait]")?.dataset.fait; if (!id) return;
+  const regl = reglages(), x = types(regl).find(n => n.id === id); if (!x) return;
+  const aussi = remisAuMax(x, regl), liste = aussi.map(n => n.nom).join(", ");
+  if (!confirm(x.lot ? `Lot de PA changé et nettoyage ${liste} fait sur la machine ${choix} ?`
+    : `Nettoyage « ${x.nom} » terminé sur la machine ${choix} ?` + (liste ? `\nIl remet aussi au maximum : ${liste}.` : ""))) return;
+  const m = parNumero.get(choix), rec = etat.machines[choix], t = Date.now();
+  const lus = { ...rec?.lus };
+  const relancer = total => {
+    const echeances = { ...rec?.echeances };
+    if (!(x.limite > 0)) delete echeances[id];
+    for (const n of [x, ...aussi]) { if (n.limite > 0) echeances[n.id] = total + n.limite; lus[n.id] = t; }
+    return echeances;
+  };
+  const plan = calculer(m, rec, regl);
+  // OF terminé, panne ou aucun relevé : rien à recaler, seuls les décomptes repartent
+  if (!plan || x.finOF && t >= plan.finHousses) return majMachine(choix, { echeances: relancer(estimation(rec, plan, t).total), lus });
+  // le nettoyage vient de finir : la machine en est restée là où elle s'est arrêtée, le calcul repart de maintenant
+  const debut = t - (x.arret && !x.finOF ? Math.max(0, x.duree || 0) * MIN : 0);
+  const est = estimation(rec, plan, Math.max(rec.releve, debut));
+  majMachine(choix, { ...repere(m, est, t), echeances: relancer(est.total), lus });
+});
+
+/* Réinitialisation de la seule machine choisie */
+$("#boutonRaz").addEventListener("click", () => {
+  const n = choix;
+  if (!parNumero.has(n) || !confirm(`Réinitialiser la machine ${n} ?\n\nSon relevé, ses décomptes de nettoyage, son stock de PA et sa panne seront effacés.\nLes autres machines ne changent pas.`)) return;
+  viderSaisie(); cleFormulaire = ""; $("#refs")._html = null;
+  // la fiche reste, vide et datée : ainsi les autres postes l'effacent aussi au lieu de la faire réapparaître
+  etat.machines[n] = { maj: suivant(etat.machines[n]?.maj) };
+  changer();
+});
+
+/* Panne et remise en marche */
+let saisiePanne = null;
+$("#boutonPanne").addEventListener("click", () => {
+  const m = parNumero.get(choix); if (!m) return;
+  const rec = etat.machines[m.n], regl = reglages(), t = Date.now(), reprise = !!rec?.panne;
+  const plan = calculer(m, rec, regl), nets = etatNettoyages(rec, regl, plan, t).filter(n => !n.x.lot);
+  const estime = plan && repere(m, estimation(rec, plan, t), t);
+  saisiePanne = { n: m.n, reprise, heureModifiee: false };
+  $("#titrePanne").textContent = reprise ? `Remettre en marche la machine ${m.n}` : `Machine ${m.n} en panne`;
+  $("#aidePanne").textContent = reprise ? "Vérifie les valeurs sur la machine et corrige-les si besoin." : "Recopie les valeurs affichées par la machine.";
+  $("#nLibelleHeure").textContent = reprise ? "Heure de reprise" : "Heure de la panne";
+  $("#nValider").textContent = reprise ? "Remettre en marche" : "Suspendre la production";
+  $("#nHousse").max = m.housses; $("#nFaites").max = m.pieces;
+  $("#nHousse").value = reprise ? rec.housse : ""; $("#nFaites").value = reprise ? rec.faites : "";
+  $("#nHousse").placeholder = estime ? "estimé : " + estime.housse : "";
+  $("#nFaites").placeholder = estime ? "estimé : " + nb(estime.faites) : "";
+  $("#nRestants").innerHTML = nets.map(({ x, reste }) => `<label>Restant&nbsp;: ${esc(x.nom)}<input type="text" inputmode="numeric" pattern="-?[0-9\\s]+" required data-panne="${esc(x.id)}"
+    value="${reprise && reste != null ? nb(reste) : ""}" placeholder="${reste == null ? "lu sur la machine" : "estimé : " + nb(Math.max(0, reste))}"></label>`).join("");
+  $("#nHeure").value = hm(t);
+  $("#panne").showModal();
+});
+$("#nAnnuler").addEventListener("click", () => $("#panne").close());
+$("#nHeure").addEventListener("input", () => saisiePanne.heureModifiee = true);
+$("#formPanne").addEventListener("change", e => {
+  if (!e.target.dataset.panne) return;
+  const v = entier(e.target.value);
+  if (v != null) e.target.value = nb(v);
+});
+$("#formPanne").addEventListener("submit", e => {
+  e.preventDefault();
+  const { n, reprise, heureModifiee } = saisiePanne;
+  const m = parNumero.get(n), ancien = etat.machines[n], t = Date.now();
+  if (!m) { alert("Cette machine vient d'être supprimée sur un autre poste."); $("#panne").close(); return; }
+  if (!!ancien?.panne !== reprise) { alert("L'état de cette machine vient d'être changé sur un autre poste."); $("#panne").close(); return; }
+  const heure = heureModifiee ? heureProche($("#nHeure").value, t) : t;
+  const housse = Number($("#nHousse").value), faites = Number($("#nFaites").value);
+  const total = cumulApres(m, ancien, housse, faites, heure);
+  const echeances = decomptesApres(m, ancien, total, heure), lus = { ...ancien?.lus };
+  for (const c of $("#nRestants").querySelectorAll("input")) { echeances[c.dataset.panne] = total + entier(c.value); lus[c.dataset.panne] = heure; }
+  $("#panne").close();
+  viderSaisie(); cleFormulaire = "";
+  majMachine(n, { housse, faites, releve: heure, total, echeances, lus, estime: false, posReelle: position(m, { housse, faites }), panne: reprise ? null : { depuis: heure } });
+});
+
+/* Réglages */
+$("#ouvrirReglages").addEventListener("click", () => {
+  fermerApres = false; $("#sMdp").value = "";
+  $("#sMdp").placeholder = acces ? "déjà enregistré" : "";
+  $("#sMdp").disabled = $("#connecter").disabled = !SERVICE;
+  $("#mNum").setCustomValidity(""); $("#aMdp").value = "";
+  $("#reglages").showModal(); rendreAcces(); rendreParc(true); rendreTypes(true);
+});
+$("#fermerReglages").addEventListener("click", () => $("#reglages").close());
+$("#reglages").addEventListener("close", () => { $("#aMdp").value = ""; verrouiller(); });
+/* par sécurité : rien de réservé ne passe quand c'est verrouillé */
+for (const [bloc, ferme] of [["#blocMachines", reserve], ["#blocNettoyages", reserve], ["#blocFond", anonyme]])
+  for (const type of ["click", "input", "change", "submit"])
+    $(bloc).addEventListener(type, e => { if (ferme()) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+for (const type of ["pointerdown", "keydown", "input"]) $("#reglages").addEventListener(type, () => dernierGeste = Date.now(), true);
+$("#formAdmin").addEventListener("submit", e => {
+  e.preventDefault();
+  const mdp = $("#aMdp").value.trim(); $("#aMdp").value = "";
+  if (mdp && SERVICE) deverrouiller(mdp);
+});
+$("#verrouiller").addEventListener("click", verrouiller);
+$("#etatSync").addEventListener("click", () => $("#ouvrirReglages").click());
+$("#mZone").innerHTML = optionsZones(0);
+$("#parc").addEventListener("change", e => {
+  const champ = e.target.dataset.champ; if (!champ) return;
+  const n = e.target.closest("[data-fiche]").dataset.fiche, m = parNumero.get(n); if (!m) return;
+  const v = champ === "pieces" ? entier(e.target.value) : Number(e.target.value);
+  if (champ !== "zone" && !(v > 0)) { e.target.value = valeurFiche(m, champ); return; }   // case vide ou fausse : l'ancienne valeur revient
+  if (champ === "pieces") e.target.value = nb(v);
+  if (v !== m[champ]) reglerMachine(n, { [champ]: v });
+});
+$("#parc").addEventListener("click", e => {
+  const fleche = e.target.closest("[data-sens]");
+  if (fleche) {
+    const n = fleche.closest("[data-fiche]").dataset.fiche, sens = fleche.dataset.sens;
+    deplacer(n, Number(sens)); rendreParc(true);
+    // la sélection suit la machine déplacée (pratique au clavier)
+    const f = [...$("#parc").querySelectorAll("[data-fiche]")].find(x => x.dataset.fiche === n);
+    (f?.querySelector(`[data-sens="${sens}"]:enabled`) || f?.querySelector("[data-sens]:enabled"))?.focus();
+    return;
+  }
+  const n = e.target.closest("[data-oter]")?.dataset.oter;
+  if (!n || MACHINES.length < 2 || !confirm(`Supprimer la machine ${n} ?\n\nElle disparaît aussi des postes connectés et son suivi de production est effacé.`)) return;
+  etat.parc[n] = { suppr: true, maj: suivant(etat.parc[n]?.maj) };
+  etat.machines[n] = { maj: suivant(etat.machines[n]?.maj) };
+  changer(); rendreParc(true);
+});
+$("#mNum").addEventListener("input", e => e.target.setCustomValidity(""));
+$("#mPieces").addEventListener("input", e => e.target.setCustomValidity(""));
+$("#formMachine").addEventListener("submit", e => {
+  e.preventDefault();
+  const numero = $("#mNum"), n = numero.value.trim(), pieces = entier($("#mPieces").value);
+  numero.setCustomValidity(!n ? "Écris un numéro." : parNumero.has(n) ? "Cette machine existe déjà." : n in {} ? "Ce nom n'est pas accepté." : "");
+  $("#mPieces").setCustomValidity(pieces > 0 ? "" : "Doit être plus grand que 0.");
+  if (!e.target.reportValidity()) return;
+  reglerMachine(n, { zone: Number($("#mZone").value), cadence: Number($("#mCadence").value), pieces });
+  const zone = $("#mZone").value;
+  e.target.reset(); $("#mZone").value = zone;
+  rendreParc(true);
+});
+$("#types").addEventListener("change", e => {
+  const champ = e.target.dataset.champ; if (!champ) return;
+  const id = e.target.closest("[data-type]").dataset.type;
+  const v = champ === "arret" || champ === "finOF" ? e.target.checked : champ === "limite" || champ === "alerte" ? Math.max(0, entier(e.target.value) || 0) : champ === "duree" ? Math.max(0, Number(e.target.value) || 0) : e.target.value;
+  majReglages({ nettoyages: reglages().nettoyages.map(x => x.id === id ? { ...x, [champ]: v } : x) });
+  if (champ === "finOF") rendreTypes(true);
+});
+$("#types").addEventListener("click", e => {
+  const id = e.target.closest("[data-retirer]")?.dataset.retirer;
+  if (!id || !confirm("Supprimer ce type de nettoyage ?")) return;
+  majReglages({ nettoyages: reglages().nettoyages.filter(x => x.id !== id) });
+  rendreTypes(true);
+});
+$("#ajouterType").addEventListener("click", () => {
+  majReglages({ nettoyages: [...reglages().nettoyages, { id: "n" + Date.now().toString(36), nom: "Nouveau nettoyage", limite: 500000, duree: 15, arret: true }] });
+  rendreTypes(true);
+});
+$("#dureeOF").addEventListener("change", e => majReglages({ dureeOF: Math.max(0, Number(e.target.value) || 0) }));
+
+$("#fondCouleur").addEventListener("input", e => { ecrire(CLE_FOND, { couleur: e.target.value, image: "" }); appliquerFond(); });
+$("#fondImage").addEventListener("change", async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const image = await reduireImage(f);
+    if (!ecrire(CLE_FOND, { couleur: $("#fondCouleur").value, image })) alert("Image trop lourde pour ce navigateur.");
+    appliquerFond();
+  } catch { alert("Ce fichier n'a pas pu être lu comme une image."); }
+  e.target.value = "";
+});
+$("#fondDefaut").addEventListener("click", () => { try { localStorage.removeItem(CLE_FOND); } catch {} appliquerFond(); });
+
+$("#formSync").addEventListener("submit", e => {
+  e.preventDefault();
+  const mdp = $("#sMdp").value.trim(); if (!mdp || !SERVICE) return;
+  if (admin && aEnvoyer()) finAdmin = true; else sortirAdmin();      // des réglages pas encore partis partent d'abord
+  acces = { mdp }; version = 0; etiquette = distant = null; refuse = false; fermerApres = true;
+  ecrire(CLE_SYNC, acces); statut("Connexion…"); rendreAcces(); synchroniser();
+});
+$("#deconnecter").addEventListener("click", () => { oublier(); refuse = fermerApres = false; $("#sMdp").value = $("#sMdp").placeholder = ""; rendreAcces(); synchroniser(); });
+
+/* Démarrage */
+function battement() {
+  const t = Date.now();
+  $("#horloge").textContent = hm(t);
+  if (!heureModifiee && document.activeElement !== $("#pHeure")) $("#pHeure").value = hm(t);
+  if (deverrouille() && t - dernierGeste > 5 * MIN) $("#reglages").close();
+  rendre();
+}
+window.addEventListener("storage", e => { if (e.key === CLE) { etat = fusion(etat, lire(CLE, null)); rendre(); } });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { battement(); synchroniser(); } });
+appliquerFond(); battement(); synchroniser();
+setInterval(battement, 1000);
+setInterval(continu, 100);
+setInterval(synchroniser, Math.max(10, CONFIG.sync.secondes) * 1000);
+</script>
+</body>
+</html>
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atelier – Pauses et production</title>
+<link rel="icon" href="data:,">
+
+<script>
+/* ═══════════════════════════════════════════════════════════════════
+   À REMPLIR : seule cette partie est à modifier
+   ═══════════════════════════════════════════════════════════════════ */
+const CONFIG = {
+
+  // MACHINES : tu peux les régler dans la page (« Réglages ») ou ici, une ligne par machine.
+  // Une machine ajoutée, modifiée ou supprimée dans la page garde ce réglage : sa ligne ici est alors ignorée.
+  // Les noms des zones, eux, ne se changent qu'ici.
+  //   n       = numéro de machine (chaque numéro doit être unique)
+  //   cadence = produits par minute
+  //   pieces  = pièces par housse (4500, 6000, 8000…)
+  //   housses = facultatif, si l'OF de cette machine n'a pas 127 housses
+  zones: [
+    { nom: "Zone 1", machines: [
+      { n: "1", cadence: 450, pieces: 8000 },
+      { n: "2", cadence: 450, pieces: 8000 },
+      { n: "3", cadence: 450, pieces: 8000 },
+    ]},
+    { nom: "Zone 2", machines: [
+      { n: "4", cadence: 450, pieces: 8000 },
+      { n: "5", cadence: 450, pieces: 8000 },
+    ]},
+  ],
+  houssesParOF: 127,
+  // La case d'une machine pulse dès le début de cette housse (sur 127), de plus en plus fort jusqu'à la fin de l'OF
+  pulseDes: 120,
+
+  // PAUSES
+  dureesPause: [30, 45],
+
+  // NETTOYAGES ET CHANGEMENT D'OF.
+  // Dès qu'on les modifie dans « Réglages », la page garde ces réglages et ignore les lignes ci-dessous.
+  //   limite : valeur à laquelle le décompte repart après le nettoyage (en pièces)
+  //   duree  : en minutes (valeurs d'EXEMPLE) ; arret : true si la machine s'arrête pendant le nettoyage
+  //   finOF  : true = se fait quand l'OF est fini, sans arrêter la machine avant : la page prévient seulement
+  //   alerte : (avec finOF) prévenir si le décompte passe sous cette valeur avant la fin de l'OF
+  //   remet  : autres nettoyages dont le décompte repart aussi au maximum quand celui-ci est fait
+  // changementDeLot : le nettoyage à faire à chaque changement de lot de PA
+  changementDeLot: "tremie_bol",
+  dureeChangementOF: 30,
+  nettoyages: [
+    { id: "tremie_bol",  nom: "Trémie et bol", limite: 500000,  duree: 20, arret: true },
+    { id: "frequentiel", nom: "Fréquentiel",   limite: 3000000, finOF: true, alerte: 1000000, remet: ["tremie_bol"] },  // limite à ajuster
+  ],
+
+  // FOND pour tous les postes : mets ton image dans le dépôt, puis écris son nom, ex. image: "fond.jpg"
+  fond: { couleur: "#10151c", image: "" },
+
+  // PARTAGE ENTRE POSTES : colle ici l'adresse de ton service Cloudflare (fichier worker.js),
+  // ex. "https://atelier.moncompte.workers.dev". Les mots de passe se tapent dans la page : jamais dans ce fichier.
+  sync: { adresse: "atelier.trolorder.workers.dev", secondes: 15 },
+};
+/* ═══════════════════ fin de la partie à remplir ═══════════════════ */
+</script>
+
+<style>
+:root{
+  color-scheme:dark;
+  --carte:rgba(22,28,37,.93); --creux:#0e131a; --bord:#303b4a;
+  --txt:#eef2f6; --doux:#9eabbb; --accent:#ffb62e; --ok:#46c98b; --alerte:#ff6b5e; --net:#58b7ff; --of:#c79bff;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:76px}
+body{margin:0;min-height:100vh;font:17px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--txt);
+  background:#10151c center/cover no-repeat fixed}
+header{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:10px 16px;
+  background:#161c25;border-bottom:1px solid var(--bord)}
+header nav{display:flex;gap:8px}
+header .fin{margin-left:auto;display:flex;gap:14px;align-items:center}
+#horloge{font-size:1.5rem;font-weight:700;font-variant-numeric:tabular-nums}
+#etatSync{font-size:.85rem;color:var(--doux);max-width:34ch;cursor:pointer}
+#etatSync.ok,#sEtat.ok{color:var(--ok)} #etatSync.erreur,#sEtat.erreur{color:var(--alerte)}
+main{max-width:1280px;margin:0 auto;padding:16px;display:grid;gap:20px}
+section{background:var(--carte);border:1px solid var(--bord);border-radius:12px;padding:16px;min-width:0}
+h2{margin:0;font-size:1.35rem} h3{margin:0 0 8px;font-size:1.05rem}
+#pauses h2{margin-bottom:14px}
+.sous{margin:2px 0 14px;color:var(--doux);font-size:.92rem}
+button,.btn,input,select{font:inherit;color:var(--txt);border:1px solid var(--bord);border-radius:8px;min-height:44px}
+input,select{background:var(--creux);padding:6px 10px;width:100%}
+button,.btn{background:#263140;padding:6px 16px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+button:hover,.btn:hover{border-color:var(--accent)}
+button.principal{background:var(--accent);border-color:var(--accent);color:#15100a;font-weight:700}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+input:disabled{opacity:.4}
+[hidden]{display:none!important}
+label,.champ{display:grid;gap:4px;font-size:.85rem;color:var(--doux);min-width:0}
+label input,label select{font-size:1.05rem}
+.formulaire{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;align-items:end;margin-bottom:16px}
+.durees{display:flex;gap:6px}
+.durees label{flex:1;display:block}
+.machines{grid-column:1/-1}
+.cases{display:flex;flex-wrap:wrap;gap:10px 24px}
+.cases>div{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.cases span{min-width:56px}
+.durees input,.cases input{position:absolute;opacity:0;width:1px;min-height:0}
+.durees span,.cases span{display:flex;align-items:center;justify-content:center;min-height:44px;border:1px solid var(--bord);border-radius:8px;background:var(--creux);color:var(--txt);font-size:1rem;cursor:pointer;white-space:nowrap;padding:0 8px}
+.durees input:checked+span,.cases input:checked+span{background:var(--accent);color:#15100a;border-color:var(--accent);font-weight:700}
+.durees input:focus-visible+span,.cases input:focus-visible+span{outline:3px solid #fff}
+.zones{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;align-items:start}
+.zone{background:var(--creux);border-radius:10px;padding:12px;min-width:0}
+.zone h3{display:flex;justify-content:space-between;gap:8px}
+.compte{color:var(--ok);font-weight:700} .compte.absents{color:var(--accent)}
+ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.absent{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px 12px;align-items:center;background:#1c2430;border-radius:8px;padding:10px;border-left:5px solid var(--accent)}
+.absent.retard{border-left-color:var(--alerte)} .absent.prevue{border-left-color:var(--bord);opacity:.75}
+.absent b{font-size:1.15rem;overflow-wrap:anywhere} .absent small{display:block;color:var(--doux)}
+.reste{text-align:right;font-weight:700;font-size:1.2rem;font-variant-numeric:tabular-nums}
+.retard .reste{color:var(--alerte)}
+.actions{display:flex;gap:6px}
+.barre{grid-column:1/-1;height:6px;background:var(--creux);border-radius:3px;overflow:hidden}
+.barre i{display:block;height:100%;background:var(--accent)} .retard .barre i{background:var(--alerte)}
+.vide{color:var(--doux);margin:6px 0}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:8px;border-bottom:1px solid var(--bord);vertical-align:top}
+th{font-size:.8rem;color:var(--doux);font-weight:600}
+.tuiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;margin-bottom:14px}
+.tuile{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:2px;text-align:left;padding:10px;background:var(--creux)}
+.tuile.choisie{border:2px solid var(--accent);background:#2a2415}
+.tuile small{color:var(--doux)}
+.tuile.enpanne{background:#3a1a17;border:2px solid var(--alerte)} .tuile.enpanne.choisie{border-color:var(--accent)}
+/* --f va de 0 (début de la pulsation) à 1 (fin d'OF) : plus rapide, plus large, plus lumineux */
+.tuile.pulse{border-width:2px;animation:pulse calc(2.4s - var(--f) * 1.9s) ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 calc(2px + var(--f) * 8px) var(--of);border-color:var(--of);background:rgb(199 155 255 / calc(.12 + var(--f) * .3))}}
+.tuile.pulse small:not(.attention):not(.tard){color:var(--txt)}
+.attention,.tuile small.attention{color:var(--accent)}
+#alertes{flex-basis:100%;background:#4a3510;border:1px solid var(--accent);border-radius:8px;padding:8px 12px;font-weight:700}
+.entete-machine{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+.entete-machine h3{margin:0} .panneau .avis{margin-bottom:12px}
+.entete-machine .boutons{display:flex;flex-wrap:wrap;gap:8px} #boutonRaz:disabled{opacity:.4;cursor:default}
+button.danger{background:#5a2620;border-color:var(--alerte);font-weight:700}
+#panne{width:min(560px,94vw)} .boutons{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
+.panneau{border-top:1px solid var(--bord);padding-top:14px}
+.refs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:10px;margin-bottom:14px}
+.ref{background:var(--creux);border:3px solid var(--bord);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.ref>[data-fait]{margin-top:auto}
+.ref .decompte{font-size:2rem;font-weight:700;font-variant-numeric:tabular-nums}
+.contenu{display:contents}
+.ref small{color:var(--doux)} .ref p{margin:0}
+.ref.vert{border-color:var(--ok)} .ref.orange{border-color:#ff8c1a} .ref.rouge{border-color:var(--alerte)}
+.ref.du p,.ref.du .decompte{color:var(--alerte);font-weight:700}
+.ref.prevu p{color:var(--accent);font-weight:700}
+.saisie{display:flex;gap:8px;align-items:end} .saisie label{flex:1}
+.saisie.lot{flex-direction:column;align-items:stretch}
+.ref button:hover{border-color:var(--txt)} .ref :focus-visible{outline-color:var(--txt)}
+.resume .attention{display:block;font-weight:700}
+.resume{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-bottom:12px}
+.resume div{background:var(--creux);border-radius:8px;padding:10px}
+.resume small{display:block;color:var(--doux)} .resume b{font-size:1.2rem}
+.defile{max-height:520px;overflow:auto;background:var(--creux);border-radius:8px}
+#planning th:nth-child(1){width:15%} #planning th:nth-child(2){width:31%} #planning th:nth-child(3){width:16%}
+@media (max-width:600px){   /* petit écran : le délai passe sous la ligne */
+  #planning table,#planning tbody{display:block} #planning thead{display:none}
+  #planning tbody tr{display:grid;grid-template-columns:auto 1fr auto;border-bottom:1px solid var(--bord)}
+  #planning td{border:0} #planning td:nth-child(4){grid-column:1/-1;padding-top:0}
+  #planning td[data-pos]{text-align:right} #planning td[data-pos]::after{content:" pièces"}
+  #planning td:nth-child(3):not([data-pos]){display:none} #planning tr.jour td{grid-column:1/-1}
+}
+tr.jour td{background:#222c39;font-weight:700}
+tr.jour td::first-letter{text-transform:uppercase}
+tr.net td:nth-child(2){color:var(--net);font-weight:700}
+tr.of td{color:var(--of);font-weight:700}
+tr.net{background:rgba(88,183,255,.09)} tr.of{background:rgba(199,155,255,.13)}
+tr.finof{background:rgba(255,182,46,.13)} tr.finof td{color:var(--accent);font-weight:700}
+.tard,.tuile small.tard,tr.net td.tard{color:var(--alerte)}
+.avis{background:#4a2420;border:1px solid var(--alerte);border-radius:10px;padding:12px}
+dialog{background:#161c25;color:var(--txt);border:1px solid var(--bord);border-radius:12px;width:min(900px,94vw);max-height:90vh;padding:16px}
+dialog::backdrop{background:rgba(0,0,0,.7)}
+fieldset{border:1px solid var(--bord);border-radius:10px;margin:0 0 14px;padding:12px;min-width:0}
+legend{font-weight:700;padding:0 6px}
+.grille{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;align-items:end}
+.type{display:grid;grid-template-columns:1.6fr 1.2fr .8fr auto auto auto;gap:8px;align-items:end;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--bord)}
+.coche{display:flex;align-items:center;gap:6px;min-height:44px;color:var(--txt)}
+.coche input{width:22px;min-height:22px}
+.fiche{display:grid;grid-template-columns:minmax(200px,1.3fr) repeat(3,minmax(0,1fr)) 120px;gap:8px;align-items:end;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--bord)}
+.tete{display:flex;align-items:center;gap:6px;min-width:0} .tete b{margin-left:4px;overflow-wrap:anywhere}
+.tete button{flex:none;width:44px;padding:0}
+#parc h4{margin:0 0 8px;font-size:1rem;color:var(--accent)}
+.fiche button:disabled{opacity:.4;cursor:default}
+#formMachine{margin:0;padding:0;border:0}
+input[type=color]{padding:3px;height:44px}
+@media (max-width:760px){
+  .type{grid-template-columns:1fr 1fr}
+  .fiche{grid-template-columns:1fr 1fr}
+  .tete{grid-column:1/-1}
+  .zones{grid-template-columns:1fr}
+  .absent{grid-template-columns:minmax(0,1fr) auto}
+  .actions{grid-column:1/-1;justify-content:flex-end}
+  header{position:static}
+}
+</style>
+</head>
+<body>
+
+<header>
+  <nav>
+    <a class="btn" href="#pauses">Pauses</a>
+    <a class="btn" href="#production">Production</a>
+  </nav>
+  <div class="fin">
+    <span id="etatSync" role="status"></span>
+    <span id="horloge"></span>
+    <button type="button" id="ouvrirReglages">Réglages</button>
+  </div>
+  <div id="alertes" role="status" hidden></div>
+</header>
+
+<main>
+  <div id="avis" class="avis" hidden></div>
+
+  <section id="pauses">
+    <h2>Gestion des pauses</h2>
+    <form id="formPause" class="formulaire" autocomplete="off">
+      <div class="champ machines" role="group" aria-label="Machines"><span>Machines</span><div class="cases" id="pMachines"></div></div>
+      <label>Nom<input id="pNom" list="noms" required maxlength="40"></label>
+      <datalist id="noms"></datalist>
+      <label>Début de pause<input id="pHeure" type="time" required></label>
+      <div class="champ" role="radiogroup" aria-label="Durée de la pause"><span>Durée</span><div class="durees" id="pDurees"></div></div>
+      <button class="principal">Partir en pause</button>
+    </form>
+    <div class="zones" id="listePauses"></div>
+  </section>
+
+  <section id="production">
+    <h2>Suivi de production</h2>
+    <p class="sous">Choisis une machine, puis saisis le relevé du compteur.</p>
+    <div id="tuiles"></div>
+    <div class="panneau">
+      <div class="entete-machine">
+        <h3 id="titreMachine"></h3>
+        <div class="boutons"><button type="button" id="boutonRaz"></button><button type="button" id="boutonPanne"></button></div>
+      </div>
+      <div id="bandeauPanne" class="avis" role="status" hidden></div>
+      <p class="sous" id="dernierReleve"></p>
+      <form id="formProd" class="formulaire" autocomplete="off">
+        <label>Housse en cours (n°)<input id="fHousse" type="number" min="1" step="1" required inputmode="numeric"></label>
+        <label>Pièces déjà faites dans cette housse<input id="fFaites" type="number" min="0" step="1" required inputmode="numeric"></label>
+        <label>Heure du relevé<input id="fHeure" type="time" required></label>
+        <button class="principal">Calculer</button>
+      </form>
+      <p class="sous" id="aide">Recopie dans chaque carte les pièces restantes affichées par la machine, puis OK. Nettoyage terminé ? Clique « Nettoyage fait » : le décompte repart au maximum. Changement de lot de PA : remplis sa carte pour savoir quand il arrivera.</p>
+      <div class="refs" id="refs"></div>
+      <div id="planning"></div>
+    </div>
+  </section>
+</main>
+
+<dialog id="panne" aria-labelledby="titrePanne">
+  <form id="formPanne" autocomplete="off">
+    <h3 id="titrePanne"></h3>
+    <p class="sous" id="aidePanne"></p>
+    <div class="grille">
+      <label>Numéro de housse<input id="nHousse" type="number" min="1" step="1" required inputmode="numeric"></label>
+      <label>Pièces dans la housse<input id="nFaites" type="number" min="0" step="1" required inputmode="numeric"></label>
+      <div class="contenu" id="nRestants"></div>
+      <label><span id="nLibelleHeure"></span><input id="nHeure" type="time" required></label>
+    </div>
+    <div class="boutons"><button type="button" id="nAnnuler">Annuler</button><button class="principal" id="nValider"></button></div>
+  </form>
+</dialog>
+
+<dialog id="reglages">
   <fieldset>
     <legend>Partage entre les postes</legend>
     <form id="formSync" class="grille">
