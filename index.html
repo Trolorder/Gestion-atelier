@@ -139,18 +139,19 @@ th{font-size:.8rem;color:var(--doux);font-weight:600}
 @keyframes pulse{50%{box-shadow:0 0 0 calc(2px + var(--f) * 8px) var(--of);border-color:var(--of);background:rgb(199 155 255 / calc(.12 + var(--f) * .3))}}
 .tuile.pulse small:not(.attention):not(.tard){color:var(--txt)}
 .attention,.tuile small.attention{color:var(--accent)}
-#alertes{flex-basis:100%;background:#4a3510;border:1px solid var(--accent);border-radius:8px;padding:8px 12px;font-weight:700}
+#alertes,#enReunion{flex-basis:100%;background:#4a3510;border:1px solid var(--accent);border-radius:8px;padding:8px 12px;font-weight:700}
+#enReunion{background:#12324a;border-color:var(--net)}
+[inert]{opacity:.5}   /* pendant une réunion, tout est figé */
 .entete-machine{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
 .entete-machine h3{margin:0} .panneau .avis{margin-bottom:12px}
 .entete-machine .boutons{display:flex;flex-wrap:wrap;gap:8px} #boutonRaz:disabled{opacity:.4;cursor:default}
 button.danger{background:#5a2620;border-color:var(--alerte);font-weight:700}
-#panne{width:min(560px,94vw)} .boutons{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
+.boutons{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
 .panneau{border-top:1px solid var(--bord);padding-top:14px}
 .refs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:10px;margin-bottom:14px}
 .ref{background:var(--creux);border:3px solid var(--bord);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;min-width:0}
 .ref>[data-fait]{margin-top:auto}
 .ref .decompte{font-size:2rem;font-weight:700;font-variant-numeric:tabular-nums}
-.contenu{display:contents}
 .ref small{color:var(--doux)} .ref p{margin:0}
 .ref.vert{border-color:var(--ok)} .ref.orange{border-color:#ff8c1a} .ref.rouge{border-color:var(--alerte)}
 .ref.du p,.ref.du .decompte{color:var(--alerte);font-weight:700}
@@ -215,10 +216,11 @@ legend{font-weight:700;padding:0 6px}
   <div class="fin">
     <span id="etatSync" role="status"></span>
     <span id="horloge"></span>
-    <button type="button" id="boutonJour" class="danger" hidden>Nouvelle journée</button>
+    <button type="button" id="boutonReunion">Réunion</button>
     <button type="button" id="ouvrirReglages">Réglages</button>
   </div>
   <div id="alertes" role="status" hidden></div>
+  <div id="enReunion" role="status" hidden></div>
 </header>
 
 <main>
@@ -261,20 +263,6 @@ legend{font-weight:700;padding:0 6px}
   </section>
 </main>
 
-<dialog id="panne" aria-labelledby="titrePanne">
-  <form id="formPanne" autocomplete="off">
-    <h3 id="titrePanne"></h3>
-    <p class="sous" id="aidePanne"></p>
-    <div class="grille">
-      <label>Numéro de housse<input id="nHousse" type="number" min="1" step="1" required inputmode="numeric"></label>
-      <label>Pièces dans la housse<input id="nFaites" type="number" min="0" step="1" required inputmode="numeric"></label>
-      <div class="contenu" id="nRestants"></div>
-      <label><span id="nLibelleHeure"></span><input id="nHeure" type="time" required></label>
-    </div>
-    <div class="boutons"><button type="button" id="nAnnuler">Annuler</button><button class="principal" id="nValider"></button></div>
-  </form>
-</dialog>
-
 <dialog id="reglages">
   <p class="sous" id="invite">Identifie-toi pour accéder aux réglages : connecte ce poste avec le mot de passe de l'atelier, ou entre le mot de passe administrateur.</p>
   <fieldset>
@@ -314,6 +302,12 @@ legend{font-weight:700;padding:0 6px}
       <button type="button" id="ajouterType">+ Ajouter un nettoyage</button>
       <label>Durée d'un changement d'OF (min)<input type="number" id="dureeOF" min="0" step="1"></label>
     </div>
+  </fieldset>
+  <fieldset id="blocJour">
+    <legend>Nouvelle journée</legend>
+    <p class="sous">Efface toutes les pauses et le suivi de toutes les machines, sur tous les postes. Les réglages sont gardés.</p>
+    <button type="button" class="danger" id="boutonJour">Nouvelle journée</button>
+    <p class="sous" id="jourEtat"></p>
   </fieldset>
   <button type="button" class="principal" id="fermerReglages">Fermer</button>
 </dialog>
@@ -370,7 +364,7 @@ function majParc() {
 /* ───── Données ───── */
 const objet = o => o && typeof o === "object" && !Array.isArray(o) ? o : {};
 function fusion(a, b) {           // pour chaque élément, la modification la plus récente gagne
-  const r = { pauses: {}, machines: {}, parc: {}, ordre: null, reglages: null };
+  const r = { pauses: {}, machines: {}, parc: {}, ordre: null, reglages: null, reunion: null };
   for (const src of [a, b]) {
     for (const cle of ["pauses", "machines", "parc"])
       for (const [id, v] of Object.entries(objet(src && src[cle])))
@@ -379,6 +373,8 @@ function fusion(a, b) {           // pour chaque élément, la modification la p
     if (o && Array.isArray(o.liste) && typeof o.maj === "number" && (!r.ordre || o.maj > r.ordre.maj)) r.ordre = o;
     const g = src && src.reglages;
     if (g && g.v === 6 && Array.isArray(g.nettoyages) && (!r.reglages || g.maj > r.reglages.maj)) r.reglages = g;
+    const u = src && src.reunion;
+    if (u && typeof u.maj === "number" && (!r.reunion || u.maj > r.reunion.maj)) r.reunion = u;
   }
   const limite = Date.now() - 24 * HEURE;   // les pauses de plus de 24 h sont effacées
   for (const [id, p] of Object.entries(r.pauses)) if (!(p.debut > limite)) delete r.pauses[id];
@@ -386,6 +382,9 @@ function fusion(a, b) {           // pour chaque élément, la modification la p
 }
 let etat = fusion(lire(CLE, null), null);
 const suivant = ancien => Math.max(Date.now(), (ancien || 0) + 1);
+/* L'heure « de travail » : figée au début d'une réunion, pour que tout s'arrête (machines, décomptes, pauses) */
+const enReunion = () => !!etat.reunion?.debut;
+const maintenant = () => etat.reunion?.debut || Date.now();
 const reglages = () => etat.reglages || { nettoyages: CONFIG.nettoyages, dureeOF: CONFIG.dureeChangementOF, maj: 0 };
 function changer() {
   if (!ecrire(CLE, etat)) alert("Impossible d'enregistrer sur ce poste (stockage du navigateur plein ou bloqué).");
@@ -427,7 +426,7 @@ function lignePause(p, t) {
 }
 
 function rendrePauses() {
-  const t = Date.now();
+  const t = maintenant();
   // arrivée à zéro, la pause est finie : elle quitte la liste (elle compte toujours dans le numéro de pause)
   const ouvertes = pausesValides().filter(p => !p.retour && t < finPause(p)).sort((a, b) => finPause(a) - finPause(b));
   // un opérateur apparaît dans chaque zone où il a au moins une machine
@@ -579,14 +578,14 @@ function remplissage(m, rec, plan, t) {
   return borne((estimation(rec, plan, t).pos - (h.n - 1) * m.pieces) / m.pieces, 0, 1);
 }
 function rendreTuiles() {
-  const t = Date.now(), regl = reglages();
+  const t = maintenant(), regl = reglages();
   dessiner($("#tuiles"), CONFIG.zones.map((z, i) => `<h3>${esc(z.nom)}</h3><div class="tuiles">${
     MACHINES.filter(m => m.zone === i).map(m => {
       const rec = etat.machines[m.n], plan = calculer(m, rec, regl);
       plans.set(m.n, plan);
       let corps = "<small>À renseigner</small>";
       if (rec?.panne) {
-        corps = `<span class="tard"><b>EN PANNE</b></span><span>depuis ${quand(rec.panne.depuis)}</span><small>Production suspendue · housse ${rec.housse} / ${m.housses}</small>`;
+        corps = `<span class="tard"><b>EN PANNE</b></span><span>depuis ${quand(rec.panne.depuis)}</span><small>Production suspendue${rec.housse ? ` · housse ${rec.housse} / ${m.housses}` : ""}</small>`;
       } else if (plan) {
         const h = plan.ev.find(e => e.genre === "housse" && e.fin > t);
         const net = plan.ev.find(e => e.genre === "net" && e.fin > t);
@@ -611,7 +610,7 @@ const noms = liste => liste.map(n => esc(n.x.nom)).join(", ");
 
 /* Bandeau en haut de page : OF terminé et nettoyage de fin d'OF à faire */
 function rendreAlertes() {
-  const t = Date.now(), regl = reglages();
+  const t = maintenant(), regl = reglages();
   const lignes = MACHINES.map(m => {
     const rec = etat.machines[m.n];
     const dus = etatNettoyages(rec, regl, calculer(m, rec, regl), t).filter(n => n.x.finOF && n.aFaire);
@@ -625,7 +624,7 @@ function rendrePanneau() {
   const m = parNumero.get(choix);
   $(".panneau").hidden = !m;
   if (!m) return;
-  const rec = etat.machines[m.n], regl = reglages(), t = Date.now();
+  const rec = etat.machines[m.n], regl = reglages(), t = maintenant();
   const sec = Math.round(m.pieces / m.cadence * 60);
   $("#titreMachine").textContent = `Machine ${m.n} · ${m.cadence} produits/min · ${m.pieces} pièces par housse · ${Math.floor(sec / 60)} min ${deux(sec % 60)} s par housse`;
   $("#fHousse").max = m.housses; $("#fFaites").max = m.pieces;
@@ -634,9 +633,8 @@ function rendrePanneau() {
   $("#boutonPanne").className = panne ? "principal" : "danger";
   $("#boutonRaz").textContent = `Réinitialiser la machine ${m.n}`;
   $("#boutonRaz").disabled = !rec || Object.keys(rec).every(c => c === "maj");   // rien à effacer
-  $("#formProd").hidden = $("#dernierReleve").hidden = !!panne;
   $("#bandeauPanne").hidden = !panne;
-  if (panne) $("#bandeauPanne").textContent = `Machine en panne depuis ${quand(panne.depuis)} (${dureeTexte((t - panne.depuis) / MIN)}). Production suspendue à la housse ${rec.housse}, ${nb(rec.faites)} pièces faites.`;
+  if (panne) $("#bandeauPanne").textContent = `Machine en panne depuis ${quand(panne.depuis)} (${dureeTexte((t - panne.depuis) / MIN)}). Production suspendue : saisis le relevé quand tu as le temps, puis « Remettre en marche ».`;
 
   $("#dernierReleve").textContent = !rec?.releve ? "Aucun relevé pour cette machine."
     : rec.estime ? `Position estimée ${quand(rec.releve)} : housse ${rec.housse}, ${nb(rec.faites)} pièces faites. Un nouveau relevé la recale.`
@@ -690,6 +688,7 @@ function rendrePanneau() {
 
   const dus = nets.filter(n => n.aFaire);
   if (panne) {
+    if (!rec.housse) { dessiner($("#planning"), `<p class="vide">Production suspendue. Saisis le relevé de la machine pour connaître le reste à produire.</p>`); return; }
     const aProduire = m.housses * m.pieces - position(m, rec);
     dessiner($("#planning"), `<p class="vide">Production suspendue. Il reste ${nb(aProduire)} pièces à produire dans cet OF (≈ ${dureeTexte(aProduire / m.cadence)} de marche, hors nettoyages). Les heures seront recalculées à la remise en marche.</p>`);
     return;
@@ -783,7 +782,7 @@ function reancrer(avant, apres, rec, regl, t) {
 }
 /* Ajoute ou modifie une machine depuis la page */
 function reglerMachine(n, modif) {
-  const avant = parNumero.get(n), actuelle = fiches().get(n) || {}, t = Date.now();
+  const avant = parNumero.get(n), actuelle = fiches().get(n) || {}, t = maintenant();
   const { zone, cadence, pieces, housses } = { ...actuelle, ...modif };
   etat.parc[n] = { zone, cadence, pieces, ...(housses ? { housses } : {}), maj: suivant(etat.parc[n]?.maj) };
   majParc();
@@ -849,7 +848,7 @@ const messageAdmin = (texte, erreur) => { const e = $("#aEtat"); e.textContent =
 function rendreAcces() {
   $("#invite").hidden = !anonyme();
   $("#blocAdmin").hidden = !SERVICE || connecte() && !protege;
-  $("#blocMachines").hidden = $("#blocNettoyages").hidden = reserve();
+  $("#blocMachines").hidden = $("#blocNettoyages").hidden = $("#blocJour").hidden = reserve();
   $("#formAdmin").hidden = deverrouille();
   $("#verrouiller").hidden = !deverrouille();
   messageAdmin(deverrouille() ? "Déverrouillé. Se reverrouille quand tu fermes cette fenêtre."
@@ -951,7 +950,7 @@ async function synchroniser() {
       if (!a.admin && !a.ok) { a.ok = true; ecrire(CLE_SYNC, a); if ($("#reglages").open) rendreAcces(); }
       integrer(protege && !a.admin);
       const aJour = distant ? stable(etat) === stable(distant)
-        : !["pauses", "machines", "parc"].some(c => Object.keys(etat[c]).length) && !etat.ordre && !etat.reglages;
+        : !["pauses", "machines", "parc"].some(c => Object.keys(etat[c]).length) && !etat.ordre && !etat.reglages && !etat.reunion;
       fait = aJour || await ecrireDistant(a);
       if (!fait) { etiquette = null; await new Promise(ok => setTimeout(ok, 300 + Math.random() * 1200)); }
     }
@@ -977,8 +976,9 @@ async function synchroniser() {
 /* Les décomptes défilent en continu : seuls les chiffres sont réécrits, sans redessiner la page */
 const ecritSi = (el, texte) => { if (el.textContent !== texte) el.textContent = texte; };
 function continu() {
-  const t = Date.now();
+  const t = maintenant();
   for (const el of document.querySelectorAll("[data-chrono]")) ecritSi(el, chrono(el.dataset.chrono - t));
+  for (const el of document.querySelectorAll("[data-depuis]")) ecritSi(el, chrono(Math.floor((Date.now() - el.dataset.depuis) / 1000) * 1000));
   for (const el of document.querySelectorAll("[data-barre]")) {
     const [debut, fin] = el.dataset.barre.split(",").map(Number);
     el.style.width = borne((t - debut) / (fin - debut) * 100, 0, 100) + "%";
@@ -996,6 +996,16 @@ function continu() {
     const echeance = rec?.echeances?.[el.dataset.decompte];
     ecritSi(el, echeance == null ? "—" : nb(Math.max(0, echeance - total)));
   }
+}
+
+/* Réunion : bouton, bandeau, et rien à saisir pendant qu'elle dure */
+function rendreReunion() {
+  const debut = etat.reunion?.debut;
+  $("#boutonReunion").textContent = debut ? "Fin de réunion" : "Réunion";
+  $("#boutonReunion").className = debut ? "principal" : "";
+  $("#enReunion").hidden = !debut;
+  dessiner($("#enReunion"), debut ? `Réunion en cours depuis ${hm(debut)} (<span data-depuis="${debut}"></span>) : machines, décomptes et pauses à l'arrêt.` : "");
+  for (const el of [$("#formPause"), $("#listePauses"), $("#formProd"), $("#refs"), $(".entete-machine .boutons")]) el.inert = !!debut;
 }
 
 /* Cases « Machines » du formulaire de pause : redessinées seulement si la liste change, sans perdre ce qui est coché */
@@ -1016,8 +1026,7 @@ function verifier() {
 }
 
 function rendre() {
-  majParc(); rendreCases(); verifier();
-  $("#boutonJour").hidden = anonyme();
+  majParc(); rendreCases(); verifier(); rendreReunion();
   rendrePauses(); rendreTuiles(); rendrePanneau(); rendreAlertes(); continu();
   if ($("#reglages").open) { rendreParc(false); rendreTypes(false); }
 }
@@ -1033,7 +1042,7 @@ $("#formPause").addEventListener("submit", e => {
   const nom = $("#pNom").value.trim(); if (!nom) { $("#pNom").value = ""; $("#pNom").reportValidity(); return; }
   const machines = casesMachines().filter(c => c.checked).map(c => c.value);
   if (!machines.length) { const c = casesMachines()[0]; c?.setCustomValidity("Coche au moins une machine."); c?.reportValidity(); return; }
-  const t = Date.now();
+  const t = maintenant();
   const id = t.toString(36) + Math.random().toString(36).slice(2, 7);
   etat.pauses[id] = { id, nom, machines, duree: Number(document.querySelector("[name=duree]:checked").value),
     debut: heureModifiee ? heureProche($("#pHeure").value, t) : t, retour: null, maj: t };
@@ -1044,7 +1053,7 @@ $("#listePauses").addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b) return;
   if (b.dataset.retour) {
     const p = etat.pauses[b.dataset.retour];
-    if (p) majPause(p.id, p.debut > Date.now() ? { suppr: true } : { retour: Date.now() });
+    if (p) majPause(p.id, p.debut > maintenant() ? { suppr: true } : { retour: maintenant() });
   }
   if (b.dataset.suppr && confirm("Supprimer cette saisie ?")) majPause(b.dataset.suppr, { suppr: true });
 });
@@ -1078,7 +1087,7 @@ function ajouterSaisies(saisies, total, rec, echeances, t) {
   return modif;
 }
 function saisirRestants(saisies) {
-  const m = parNumero.get(choix), rec = etat.machines[choix], t = Date.now();
+  const m = parNumero.get(choix), rec = etat.machines[choix], t = maintenant();
   const plan = calculer(m, rec, reglages()), est = estimation(rec, plan, t);
   // OF en cours : le calcul repart de maintenant, pour que la valeur affichée soit exactement celle saisie
   const recalage = plan && t < plan.finHousses ? repere(m, est, t) : {};
@@ -1092,7 +1101,7 @@ $("#formProd").addEventListener("submit", e => {
     if (saisies.length) { formes.forEach(f => f.reset()); saisirRestants(saisies); }
     return;
   }
-  const m = parNumero.get(choix), ancien = etat.machines[choix], t = Date.now();
+  const m = parNumero.get(choix), ancien = etat.machines[choix], t = maintenant();
   const releve = heureReleveModifiee ? heureProche($("#fHeure").value, t) : t;
   const housse = Number($("#fHousse").value), faites = Number($("#fFaites").value);
   const total = cumulApres(m, ancien, housse, faites, releve);
@@ -1115,7 +1124,7 @@ $("#refs").addEventListener("click", e => {
   const aussi = remisAuMax(x, regl), liste = aussi.map(n => n.nom).join(", ");
   if (!confirm(x.lot ? `Lot de PA changé et nettoyage ${liste} fait sur la machine ${choix} ?`
     : `Nettoyage « ${x.nom} » terminé sur la machine ${choix} ?` + (liste ? `\nIl remet aussi au maximum : ${liste}.` : ""))) return;
-  const m = parNumero.get(choix), rec = etat.machines[choix], t = Date.now();
+  const m = parNumero.get(choix), rec = etat.machines[choix], t = maintenant();
   const lus = { ...rec?.lus };
   const relancer = total => {
     const echeances = { ...rec?.echeances };
@@ -1142,60 +1151,51 @@ $("#boutonRaz").addEventListener("click", () => {
   changer();
 });
 
-/* Nouvelle journée : efface toutes les saisies (pauses et suivi de toutes les machines), les réglages restent */
+/* Réunion : tout s'arrête. À la fin, ce qui était en cours est reporté de la durée de la réunion. */
+function finReunion() {
+  const debut = etat.reunion?.debut; if (!debut) return;
+  const fin = Date.now(), d = Math.max(0, fin - debut);
+  for (const p of pausesValides()) {    // en cours : le temps restant est gardé ; prévue pendant la réunion : elle commence à la fin
+    if (p.retour || finPause(p) <= debut) continue;
+    etat.pauses[p.id] = { ...p, debut: p.debut <= debut ? p.debut + d : Math.max(p.debut, fin), maj: suivant(p.maj) };
+  }
+  for (const [n, rec] of Object.entries(etat.machines)) {     // machines en marche : tout le planning est reporté
+    if (!rec.releve || rec.panne) continue;
+    const lus = Object.fromEntries(Object.entries(rec.lus || {}).map(([id, v]) => [id, v + d]));
+    etat.machines[n] = { ...rec, releve: rec.releve + d, lus, maj: suivant(rec.maj) };
+  }
+  etat.reunion = { debut: null, maj: suivant(etat.reunion.maj) };
+  changer();
+}
+$("#boutonReunion").addEventListener("click", async () => {
+  if (!enReunion()) { etat.reunion = { debut: Date.now(), maj: suivant(etat.reunion?.maj) }; changer(); return; }
+  // un autre poste a peut-être déjà terminé la réunion : mise à jour d'abord, pour ne rien décaler deux fois
+  if (identite()) { clearTimeout(changer.minuteur); await synchroniser(); }
+  finReunion();
+});
+
+/* Nouvelle journée (Réglages, administrateur) : efface toutes les saisies (pauses et suivi de toutes les machines), les réglages restent */
 $("#boutonJour").addEventListener("click", () => {
-  if (anonyme() || !confirm("Commencer une nouvelle journée ?\n\nToutes les pauses et le suivi de toutes les machines (relevés, décomptes de nettoyage, stocks de PA, pannes) seront effacés, sur tous les postes connectés.\nLes réglages sont gardés.")) return;
+  if (reserve() || !confirm("Commencer une nouvelle journée ?\n\nToutes les pauses et le suivi de toutes les machines (relevés, décomptes de nettoyage, stocks de PA, pannes) seront effacés, sur tous les postes connectés.\nLes réglages sont gardés.")) return;
   // comme pour une seule machine : chaque effacement est daté, pour que les autres postes le reprennent
   for (const p of pausesValides()) etat.pauses[p.id] = { ...p, suppr: true, maj: suivant(p.maj) };
   for (const n of new Set([...parNumero.keys(), ...Object.keys(etat.machines)])) etat.machines[n] = { maj: suivant(etat.machines[n]?.maj) };
   $("#formPause").reset(); heureModifiee = false; $("#pHeure").value = hm(Date.now());
   casesMachines().forEach(c => c.setCustomValidity(""));
+  etat.reunion = { debut: null, maj: suivant(etat.reunion?.maj) };     // une réunion oubliée est aussi terminée
   viderSaisie(); cleFormulaire = ""; $("#refs")._html = null;
   changer();
+  $("#jourEtat").textContent = "Fait à " + hm(Date.now()) + " : pauses et machines effacées.";
 });
 
-/* Panne et remise en marche */
-let saisiePanne = null;
+/* Panne : un clic arrête la machine là où elle en est (position estimée) ; le relevé se saisit ensuite comme d'habitude.
+   Remise en marche : un clic, la production repart de la position enregistrée. */
 $("#boutonPanne").addEventListener("click", () => {
   const m = parNumero.get(choix); if (!m) return;
-  const rec = etat.machines[m.n], regl = reglages(), t = Date.now(), reprise = !!rec?.panne;
-  const plan = calculer(m, rec, regl), nets = etatNettoyages(rec, regl, plan, t).filter(n => !n.x.lot);
-  const estime = plan && repere(m, estimation(rec, plan, t), t);
-  saisiePanne = { n: m.n, reprise, heureModifiee: false };
-  $("#titrePanne").textContent = reprise ? `Remettre en marche la machine ${m.n}` : `Machine ${m.n} en panne`;
-  $("#aidePanne").textContent = reprise ? "Vérifie les valeurs sur la machine et corrige-les si besoin." : "Recopie les valeurs affichées par la machine.";
-  $("#nLibelleHeure").textContent = reprise ? "Heure de reprise" : "Heure de la panne";
-  $("#nValider").textContent = reprise ? "Remettre en marche" : "Suspendre la production";
-  $("#nHousse").max = m.housses; $("#nFaites").max = m.pieces;
-  $("#nHousse").value = reprise ? rec.housse : ""; $("#nFaites").value = reprise ? rec.faites : "";
-  $("#nHousse").placeholder = estime ? "estimé : " + estime.housse : "";
-  $("#nFaites").placeholder = estime ? "estimé : " + nb(estime.faites) : "";
-  $("#nRestants").innerHTML = nets.map(({ x, reste }) => `<label>Restant&nbsp;: ${esc(x.nom)}<input type="text" inputmode="numeric" pattern="-?[0-9\\s]+" required data-panne="${esc(x.id)}"
-    value="${reprise && reste != null ? nb(reste) : ""}" placeholder="${reste == null ? "lu sur la machine" : "estimé : " + nb(Math.max(0, reste))}"></label>`).join("");
-  $("#nHeure").value = hm(t);
-  $("#panne").showModal();
-});
-$("#nAnnuler").addEventListener("click", () => $("#panne").close());
-$("#nHeure").addEventListener("input", () => saisiePanne.heureModifiee = true);
-$("#formPanne").addEventListener("change", e => {
-  if (!e.target.dataset.panne) return;
-  const v = entier(e.target.value);
-  if (v != null) e.target.value = nb(v);
-});
-$("#formPanne").addEventListener("submit", e => {
-  e.preventDefault();
-  const { n, reprise, heureModifiee } = saisiePanne;
-  const m = parNumero.get(n), ancien = etat.machines[n], t = Date.now();
-  if (!m) { alert("Cette machine vient d'être supprimée sur un autre poste."); $("#panne").close(); return; }
-  if (!!ancien?.panne !== reprise) { alert("L'état de cette machine vient d'être changé sur un autre poste."); $("#panne").close(); return; }
-  const heure = heureModifiee ? heureProche($("#nHeure").value, t) : t;
-  const housse = Number($("#nHousse").value), faites = Number($("#nFaites").value);
-  const total = cumulApres(m, ancien, housse, faites, heure);
-  const echeances = decomptesApres(m, ancien, total, heure), lus = { ...ancien?.lus };
-  for (const c of $("#nRestants").querySelectorAll("input")) { echeances[c.dataset.panne] = total + entier(c.value); lus[c.dataset.panne] = heure; }
-  $("#panne").close();
-  viderSaisie(); cleFormulaire = "";
-  majMachine(n, { housse, faites, releve: heure, total, echeances, lus, estime: false, posReelle: position(m, { housse, faites }), panne: reprise ? null : { depuis: heure } });
+  const rec = etat.machines[m.n], t = maintenant();
+  if (rec?.panne) return majMachine(m.n, { panne: null, ...(rec.housse ? { releve: t, estime: true } : {}) });
+  const plan = calculer(m, rec, reglages());
+  majMachine(m.n, { ...(plan ? repere(m, estimation(rec, plan, t), t) : {}), panne: { depuis: t } });
 });
 
 /* Réglages */
@@ -1203,13 +1203,13 @@ $("#ouvrirReglages").addEventListener("click", () => {
   fermerApres = false; $("#sMdp").value = "";
   $("#sMdp").placeholder = acces ? "déjà enregistré" : "";
   $("#sMdp").disabled = $("#connecter").disabled = !SERVICE;
-  $("#mNum").setCustomValidity(""); $("#aMdp").value = "";
+  $("#mNum").setCustomValidity(""); $("#aMdp").value = ""; $("#jourEtat").textContent = "";
   $("#reglages").showModal(); rendreAcces(); rendreParc(true); rendreTypes(true);
 });
 $("#fermerReglages").addEventListener("click", () => $("#reglages").close());
 $("#reglages").addEventListener("close", () => { $("#aMdp").value = ""; verrouiller(); });
 /* par sécurité : rien de réservé ne passe quand c'est verrouillé */
-for (const bloc of ["#blocMachines", "#blocNettoyages"])
+for (const bloc of ["#blocMachines", "#blocNettoyages", "#blocJour"])
   for (const type of ["click", "input", "change", "submit"])
     $(bloc).addEventListener(type, e => { if (reserve()) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
 for (const type of ["pointerdown", "keydown", "input"]) $("#reglages").addEventListener(type, () => dernierGeste = Date.now(), true);
