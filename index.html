@@ -124,13 +124,15 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 th,td{text-align:left;padding:8px;border-bottom:1px solid var(--bord);vertical-align:top}
 th{font-size:.8rem;color:var(--doux);font-weight:600}
 .tuiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;margin-bottom:14px}
-.tuile{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:2px;text-align:left;padding:10px;background:var(--creux);
+.tuile{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:2px;text-align:left;padding:10px 10px 32px;background:var(--creux);
   position:relative;isolation:isolate;overflow:hidden;text-shadow:0 1px 2px rgb(0 0 0 / .7)}
-/* niveau de la housse en cours : monte de bas en haut (--h va de 0 à 1) */
-.tuile::before{content:"";position:absolute;z-index:-1;left:0;right:0;bottom:0;height:calc(var(--h,0) * 100%);pointer-events:none;
-  background:rgb(88 183 255 / .34)}
-.tuile.enpanne::before{background:rgb(255 107 94 / .3)}
-.taux{position:absolute;top:10px;right:10px;font-style:normal;font-weight:700;font-variant-numeric:tabular-nums}
+/* colonnes de même largeur qui montent de bas en haut (--h va de 0 à 1) : la housse en cours, puis l'avancement vers chaque nettoyage */
+.niveaux{position:absolute;z-index:-1;inset:0;display:flex;pointer-events:none}
+.niveaux i{flex:1;position:relative;display:flex;align-items:flex-end;justify-content:center;border-left:1px solid rgb(255 255 255 / .08);--c:rgb(88 183 255 / .38)}
+.niveaux i:first-child{border-left:0}
+.niveaux i::before{content:"";position:absolute;left:0;right:0;bottom:0;height:calc(var(--h,0) * 100%);background:var(--c)}
+.tuile.enpanne .niveaux i:first-child{--c:rgb(255 107 94 / .32)}
+.niveaux em{position:relative;padding-bottom:6px;font-style:normal;font-size:.82rem;font-weight:700;font-variant-numeric:tabular-nums}
 .tuile.choisie{border:2px solid var(--accent);background:#2a2415}
 .tuile small{color:#c3cedb}
 .tuile.enpanne{background:#3a1a17;border:2px solid var(--alerte)} .tuile.enpanne.choisie{border-color:var(--accent)}
@@ -178,6 +180,8 @@ tr.net td:nth-child(2){color:var(--net);font-weight:700}
 tr.of td{color:var(--of);font-weight:700}
 tr.net{background:rgba(88,183,255,.09)} tr.of{background:rgba(199,155,255,.13)}
 tr.finof{background:rgba(255,182,46,.13)} tr.finof td{color:var(--accent);font-weight:700}
+/* housse en cours : la ligne se remplit de gauche à droite (--p, de 0 % à 100 %) */
+tr.encours{background:linear-gradient(90deg, rgb(88 183 255 / .3) var(--p,0%), transparent var(--p,0%))}
 .tard,.tuile small.tard,tr.net td.tard{color:var(--alerte)}
 .tuile .tard,.tuile small.tard{color:#ff9d93}
 .avis{background:#4a2420;border:1px solid var(--alerte);border-radius:10px;padding:12px}
@@ -577,8 +581,20 @@ function remplissage(m, rec, plan, t) {
   if (!h) return 1;                      // OF terminé : la dernière housse est pleine
   return borne((estimation(rec, plan, t).pos - (h.n - 1) * m.pieces) / m.pieces, 0, 1);
 }
+/* Niveaux d'une case, de 0 à 1 (null : pas de donnée) : la housse en cours, puis l'avancement vers chaque nettoyage
+   (0 : juste fait, 1 : à faire), dans l'ordre des Réglages */
+const COULEURS_NETTOYAGE = ["rgb(70 201 139 / .4)", "rgb(255 150 40 / .42)", "rgb(199 155 255 / .4)", "rgb(255 220 90 / .4)"];
+function niveaux(m, rec, plan, regl, t) {
+  const { total } = estimation(rec, plan, t);
+  return [remplissage(m, rec, plan, t), ...regl.nettoyages.map(x => {
+    const echeance = rec?.echeances?.[x.id];
+    return echeance == null || !(x.limite > 0) ? null : borne(1 - (echeance - total) / x.limite, 0, 1);
+  })];
+}
 function rendreTuiles() {
   const t = maintenant(), regl = reglages();
+  const colonnes = `<span class="niveaux" aria-hidden="true"><i><em></em></i>${regl.nettoyages.map((x, k) => `<i style="--c:${COULEURS_NETTOYAGE[k % COULEURS_NETTOYAGE.length]}"><em></em></i>`).join("")}</span>`;
+  const legende = esc("De gauche à droite : housse en cours" + regl.nettoyages.map(x => ", avancement avant " + x.nom).join(""));
   dessiner($("#tuiles"), CONFIG.zones.map((z, i) => `<h3>${esc(z.nom)}</h3><div class="tuiles">${
     MACHINES.filter(m => m.zone === i).map(m => {
       const rec = etat.machines[m.n], plan = calculer(m, rec, regl);
@@ -603,7 +619,7 @@ function rendreTuiles() {
       const housse = rec?.panne ? rec.housse : plan ? plan.ev.find(e => e.genre === "housse" && e.fin > t)?.n ?? m.housses : 0;
       const premiere = m.housses - (CONFIG.houssesParOF - CONFIG.pulseDes), pulse = housse >= premiere;
       const force = pulse ? borne((housse - premiere) / Math.max(1, m.housses - premiere), 0, 1) : 0;
-      return `<button type="button"${pulse ? ` style="--f:${force.toFixed(2)}"` : ""} class="tuile${pulse ? " pulse" : ""}${rec?.panne ? " enpanne" : ""}${m.n === choix ? " choisie" : ""}" data-machine="${esc(m.n)}" aria-pressed="${m.n === choix}"><b>Machine ${esc(m.n)}</b><em class="taux"></em>${corps}</button>`;
+      return `<button type="button"${pulse ? ` style="--f:${force.toFixed(2)}"` : ""} class="tuile${pulse ? " pulse" : ""}${rec?.panne ? " enpanne" : ""}${m.n === choix ? " choisie" : ""}" data-machine="${esc(m.n)}" aria-pressed="${m.n === choix}" title="${legende}">${colonnes}<b>Machine ${esc(m.n)}</b>${corps}</button>`;
     }).join("")}</div>`).join(""));
 }
 const noms = liste => liste.map(n => esc(n.x.nom)).join(", ");
@@ -713,11 +729,11 @@ function rendrePanneau() {
     let sep = "";
     const j = jourLong(e.debut);
     if (j !== jour) { jour = j; sep = `<tr class="jour"><td colspan="4">${j}</td></tr>`; }
-    const ligne = (classe, heure, nom, pos, delai) =>
-      sep + `<tr class="${classe}"><td>${heure}</td><td>${nom}</td>${pos == null ? "<td>—</td>" : `<td data-pos="${pos}"></td>`}<td>${delai}</td></tr>`;
+    const ligne = (classe, heure, nom, pos, delai, attr = "") =>
+      sep + `<tr class="${classe}"${attr}><td>${heure}</td><td>${nom}</td>${pos == null ? "<td>—</td>" : `<td data-pos="${pos}"></td>`}<td>${delai}</td></tr>`;
     if (e.genre === "housse")
-      return ligne("", `<b>${hm(e.fin)}</b>`, `Fin housse ${e.n} / ${m.housses}`, e.n * m.pieces,
-        dans(e === h ? "Cette housse sera finie dans" : "Arrive dans", e.fin));
+      return ligne(e === h ? "encours" : "", `<b>${hm(e.fin)}</b>`, `Fin housse ${e.n} / ${m.housses}`, e.n * m.pieces,
+        dans(e === h ? "Cette housse sera finie dans" : "Arrive dans", e.fin), e === h ? ` data-housse="${e.n}"` : "");
     if (e.genre === "fin")
       return ligne("finof", hm(e.debut), `⚠ Fin d'OF : nettoyage ${esc(e.nom)} à faire`, total, dans("Arrive dans", e.debut) + " · pas d'arrêt avant la fin");
     const plage = `${hm(e.debut)} → ${hm(e.fin)}`, enCours = e.debut <= t;
@@ -983,15 +999,21 @@ function continu() {
     const [debut, fin] = el.dataset.barre.split(",").map(Number);
     el.style.width = borne((t - debut) / (fin - debut) * 100, 0, 100) + "%";
   }
+  const regl = reglages();
   for (const el of $("#tuiles").querySelectorAll("[data-machine]")) {
     const n = el.dataset.machine, machine = parNumero.get(n); if (!machine) continue;
-    const niveau = remplissage(machine, etat.machines[n], plans.get(n), t);
-    el.style.setProperty("--h", (niveau ?? 0).toFixed(4));
-    ecritSi(el.querySelector(".taux"), niveau == null ? "" : Math.floor(niveau * 100 + 1e-6) + "\u00a0%");
+    const valeurs = niveaux(machine, etat.machines[n], plans.get(n), regl, t);
+    el.querySelectorAll(".niveaux i").forEach((colonne, k) => {
+      const v = valeurs[k];
+      colonne.style.setProperty("--h", (v ?? 0).toFixed(4));
+      ecritSi(colonne.querySelector("em"), v == null ? "" : Math.floor(v * 100 + 1e-6) + "\u00a0%");
+    });
   }
   const m = parNumero.get(choix); if (!m) return;
   const rec = etat.machines[m.n], { pos, total } = estimation(rec, calculer(m, rec, reglages()), t);
   for (const el of $("#planning").querySelectorAll("[data-pos]")) ecritSi(el, nb(Math.max(0, el.dataset.pos - pos)));
+  const cours = $("#planning tr[data-housse]");     // ligne de la housse en cours : barre de progression
+  if (cours) cours.style.setProperty("--p", (borne((pos - (cours.dataset.housse - 1) * m.pieces) / m.pieces, 0, 1) * 100).toFixed(2) + "%");
   for (const el of $("#refs").querySelectorAll("[data-decompte]")) {
     const echeance = rec?.echeances?.[el.dataset.decompte];
     ecritSi(el, echeance == null ? "—" : nb(Math.max(0, echeance - total)));
