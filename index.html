@@ -595,7 +595,7 @@ function niveaux(m, rec, plan, regl, t) {
 }
 function rendreTuiles() {
   const t = maintenant(), regl = reglages();
-  const colonnes = `<span class="niveaux" aria-hidden="true"><i data-nom="Remplissage de la housse en cours"><em></em></i>${regl.nettoyages.map((x, k) => `<i data-nom="${esc("Nettoyage : " + x.nom + " (avancement)")}" style="--c:${COULEURS_NETTOYAGE[k % COULEURS_NETTOYAGE.length]}"><em></em></i>`).join("")}</span>`;
+  const colonnes = `<span class="niveaux" aria-hidden="true"><i data-nom="Remplissage de la housse en cours"><em></em></i>${regl.nettoyages.map((x, k) => `<i data-nom="${esc("Nettoyage : ")}" style="--c:${COULEURS_NETTOYAGE[k % COULEURS_NETTOYAGE.length]}"><em></em></i>`).join("")}</span>`;
   dessiner($("#tuiles"), CONFIG.zones.map((z, i) => `<h3>${esc(z.nom)}</h3><div class="tuiles">${
     MACHINES.filter(m => m.zone === i).map(m => {
       const rec = etat.machines[m.n], plan = calculer(m, rec, regl);
