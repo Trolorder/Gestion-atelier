@@ -58,8 +58,10 @@ const CONFIG = {
     image: "https://raw.githubusercontent.com/Trolorder/Gestion-atelier/refs/heads/main/Ressource/i3LhJ.jpg" },
 
   // PARTAGE ENTRE POSTES : colle ici l'adresse de ton service Cloudflare (fichier worker.js),
-  // ex. "https://atelier.moncompte.workers.dev". Les mots de passe se tapent dans la page : jamais dans ce fichier.
-  sync: { adresse: "atelier.trolorder.workers.dev", secondes: 15 },
+  // ex. "https://atelier.moncompte.workers.dev".
+  // mdp : mot de passe de l'atelier. Écrit ici, « Connecter ce poste » n'a plus rien à taper, mais n'importe qui qui ouvre le code
+  // de la page peut le lire. Laisse "" pour le taper sur chaque poste. Le mot de passe administrateur ne va JAMAIS ici.
+  sync: { adresse: "atelier.trolorder.workers.dev", mdp: "589", secondes: 15 },
 };
 /* ═══════════════════ fin de la partie à remplir ═══════════════════ */
 </script>
@@ -114,6 +116,9 @@ label input,label select{font-size:1.05rem}
 ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}
 .absent{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px 12px;align-items:center;background:#1c2430;border-radius:8px;padding:10px;border-left:5px solid var(--accent)}
 .absent.prevue{border-left-color:var(--bord);opacity:.75}
+/* même période de pause (--periode) : même couleur */
+.absent.groupe{border-left:8px solid var(--periode);background:color-mix(in srgb, var(--periode) 16%, #1c2430)}
+.absent.groupe .barre i{background:var(--periode)}
 .absent b{font-size:1.15rem;overflow-wrap:anywhere} .absent small{display:block;color:var(--doux)}
 .reste{text-align:right;font-weight:700;font-size:1.2rem;font-variant-numeric:tabular-nums}
 .actions{display:flex;gap:6px}
@@ -417,12 +422,26 @@ const numeroPause = p => pausesValides().filter(q => cleNom(q.nom) === cleNom(p.
 
 const machinesDe = p => p.machines || [String(p.machine)];   // « machine » : saisies faites avant le choix multiple
 
-function lignePause(p, t) {
+/* Même période : les pauses qui commencent à moins de 10 min d'écart ont la même couleur (seulement à partir de deux).
+   La couleur ne dépend que de l'heure de départ du groupe : elle ne change pas quand d'autres pauses finissent. */
+const ECART_PERIODE = 10 * MIN;
+const COULEURS_PERIODE = ["#58b7ff", "#46c98b", "#c79bff", "#ff8fb3", "#ffe14d", "#ff7a45"];
+function couleursPeriodes(pauses) {
+  const triees = [...pauses].sort((a, b) => a.debut - b.debut), couleurs = new Map();
+  for (let i = 0; i < triees.length;) {
+    let j = i;
+    while (j + 1 < triees.length && triees[j + 1].debut - triees[i].debut <= ECART_PERIODE) j++;
+    if (j > i) for (let k = i; k <= j; k++) couleurs.set(triees[k].id, COULEURS_PERIODE[Math.floor(triees[i].debut / ECART_PERIODE) % COULEURS_PERIODE.length]);
+    i = j + 1;
+  }
+  return couleurs;
+}
+function lignePause(p, t, couleur) {
   const liste = machinesDe(p);
   const fin = finPause(p), prevue = p.debut > t;
   const reste = prevue ? "Prévue" : `<span data-chrono="${fin}"></span>`;
   const legende = prevue ? "à " + hm(p.debut) : "restantes";
-  return `<li class="absent${prevue ? " prevue" : ""}">
+  return `<li class="absent${prevue ? " prevue" : ""}${couleur ? " groupe" : ""}"${couleur ? ` style="--periode:${couleur}"` : ""}>
     <div><b>${esc(p.nom)}</b><small>Machine${liste.length > 1 ? "s" : ""} ${esc(liste.join(", "))} · ${prevue ? "départ" : "depuis"} ${hm(p.debut)} · retour prévu ${hm(fin)}</small>
       <small>${p.duree} min · pause n° ${numeroPause(p)}</small></div>
     <div class="reste">${reste}<small>${legende}</small></div>
@@ -435,6 +454,7 @@ function rendrePauses() {
   const t = maintenant();
   // arrivée à zéro, la pause est finie : elle quitte la liste (elle compte toujours dans le numéro de pause)
   const ouvertes = pausesValides().filter(p => !p.retour && t < finPause(p)).sort((a, b) => finPause(a) - finPause(b));
+  const couleurs = couleursPeriodes(ouvertes);
   // un opérateur apparaît dans chaque zone où il a au moins une machine
   const groupes = CONFIG.zones.map((z, i) => ({ nom: z.nom, liste: ouvertes.filter(p => machinesDe(p).some(n => parNumero.get(n)?.zone === i)) }));
   const autres = ouvertes.filter(p => !machinesDe(p).some(n => parNumero.has(n)));
@@ -442,7 +462,7 @@ function rendrePauses() {
   dessiner($("#listePauses"), groupes.map(g => {
     const absents = g.liste.filter(p => p.debut <= t).length;
     return `<div class="zone"><h3><span>${esc(g.nom)}</span><span class="compte${absents ? " absents" : ""}">${absents ? absents + (absents > 1 ? " absents" : " absent") : "Aucun absent"}</span></h3>
-      ${g.liste.length ? `<ul>${g.liste.map(p => lignePause(p, t)).join("")}</ul>` : `<p class="vide">Personne en pause.</p>`}</div>`;
+      ${g.liste.length ? `<ul>${g.liste.map(p => lignePause(p, t, couleurs.get(p.id))).join("")}</ul>` : `<p class="vide">Personne en pause.</p>`}</div>`;
   }).join(""));
 
   const noms = [...new Set(pausesValides().map(p => p.nom))].sort((a, b) => a.localeCompare(b, "fr"));
@@ -849,6 +869,12 @@ const brute = String(CONFIG.sync.adresse || "").trim();
 const SERVICE = brute && !/^https?:\/\//i.test(brute) ? "https://" + brute : brute;
 let acces = lire(CLE_SYNC, null);
 if (acces && !acces.mdp) { acces = null; try { localStorage.removeItem(CLE_SYNC); } catch {} }   // ancien réglage GitHub : effacé
+const MDP_POSTE = String(CONFIG.sync.mdp || "").trim();     // écrit dans le fichier : « Connecter ce poste » n'a rien à taper
+if (MDP_POSTE) {
+  if (acces && acces.mdp !== MDP_POSTE) { acces = { mdp: MDP_POSTE }; ecrire(CLE_SYNC, acces); }     // mot de passe changé dans le fichier : les postes suivent
+  $("#sMdp").required = false; $("#sMdp").closest("label").hidden = true;
+  $("#invite").textContent = "Identifie-toi pour accéder aux réglages : connecte ce poste, ou entre le mot de passe administrateur.";
+}
 let version = 0, etiquette = null, distant = null, occupe = false, aRefaire = false, refuse = false, fermerApres = false;
 
 /* Administrateur : si le service a un second mot de passe, lui seul change ce qui suit */
@@ -913,7 +939,9 @@ function statut(texte, classe = "", detail = texte) {
   const e = $("#etatSync"); e.textContent = texte; e.className = classe;
   const d = $("#sEtat"); d.textContent = detail; d.className = "sous " + classe;
 }
-const REFUS = ["Mot de passe refusé : clique ici pour le retaper", "erreur", "Mot de passe refusé : retape-le."];
+const REFUS = MDP_POSTE
+  ? ["Connexion refusée : vérifie « mdp » dans le fichier", "erreur", "Connexion refusée : le mot de passe écrit dans la ligne « sync » du fichier ne correspond pas à celui du service."]
+  : ["Mot de passe refusé : clique ici pour le retaper", "erreur", "Mot de passe refusé : retape-le."];
 const stable = o => JSON.stringify(o, (k, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(c => [c, v[c]])) : v);
 function oublier() { sortirAdmin(); acces = null; version = 0; etiquette = distant = null; try { localStorage.removeItem(CLE_SYNC); } catch {} }
 
@@ -1320,7 +1348,7 @@ $("#dureeOF").addEventListener("change", e => majReglages({ dureeOF: Math.max(0,
 
 $("#formSync").addEventListener("submit", e => {
   e.preventDefault();
-  const mdp = $("#sMdp").value.trim(); if (!mdp || !SERVICE) return;
+  const mdp = MDP_POSTE || $("#sMdp").value.trim(); if (!mdp || !SERVICE) return;
   if (admin && aEnvoyer()) finAdmin = true; else sortirAdmin();      // des réglages pas encore partis partent d'abord
   acces = { mdp }; version = 0; etiquette = distant = null; refuse = false; fermerApres = true;
   ecrire(CLE_SYNC, acces); statut("Connexion…"); rendreAcces(); synchroniser();
